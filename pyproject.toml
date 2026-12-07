@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vision"
+dynamic = ["version"]
+description = "A grading kit for agent tasks that run on Harbor."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+keywords = ["grading", "evaluation", "agents", "harbor", "sandbox"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.optional-dependencies]
+judge = ["harbor-rewardkit>=0.2.4"]
+
+[project.scripts]
+vision = "vision.cli:main"
+
+[tool.hatch.version]
+path = "src/vision/_version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vision"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests/boundary"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["src/vision/_vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+# E501: the formatter keeps code within the line length; the shell templates hold longer lines.
+# UP036: the entry points check the interpreter themselves, because a task image may run them on an older one.
+ignore = ["E501", "UP036"]

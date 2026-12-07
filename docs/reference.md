@@ -1,0 +1,443 @@
+# Reference
+
+- [Settings](#settings)
+- [Files in a task](#files-in-a-task)
+- [The `vision` command](#the-vision-command)
+- [`vision.grade` and `vision.outcome`](#visiongrade-and-visionoutcome)
+- [`vision.intake`](#visionintake)
+- [`vision.Session`](#visionsession)
+- [`vision.Service` and `vision.ready`](#visionservice-and-visionready)
+- [`vision.Worker`](#visionworker)
+- [`vision.measure`](#visionmeasure)
+- [`vision.files`](#visionfiles)
+- [`vision.judge`](#visionjudge)
+- [Errors](#errors)
+- [What the verifier writes](#what-the-verifier-writes)
+- [The capture folder](#the-capture-folder)
+- [What the agent's image needs](#what-the-agents-image-needs)
+
+## Settings
+
+A task declares its settings in `task.toml` under `[metadata.vision]`. `vision sync` copies them to
+`tests/vision.json`, which the grader reads.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `intake` | `"none"` | How the agent's work arrives: `"patch"` (a change to a Git repository), `"files"` (a folder it delivers), `"file"` (one file it delivers) or `"none"`. |
+| `root` | | The repository folder for `patch`; the delivered folder for `files`; the delivered file for `file`. The same absolute path in the agent's container and in the verifier. |
+| `baseline` | | For `patch`: the commit the agent started from, in lower-case hex. The verifier's copy of the repository must be checked out at it. |
+| `graded` | | Path patterns, relative to `root`, that are graded. For `patch`, everything else the agent changed is put back; for `files`, everything else is left behind. Not used for `file`. |
+| `ignored` | `[]` | Path patterns inside `graded` that are not graded, such as the paths of the grader's own hidden files. |
+| `exclude` | `[]` | For `files`: names of files or folders, at any depth, that are never collected, such as `node_modules` or `.venv`. Shell wildcards are allowed; slashes are not. |
+| `max_bytes` | 64 MiB for `patch`, 1 GiB for `files` and `file` | The largest capture accepted: the patch, or the archive of the delivered files. A larger one scores 0. |
+| `max_files` | `20000` | For `files`: the most graded files accepted. |
+| `stop` | `"user"`, or `"none"` when the agent is root | Which processes the collect step freezes before capturing: `"user"` freezes every process of the agent's user and confirms it; `"all"` freezes every process in the container but the first; `"none"` freezes nothing. |
+| `agent_user` | `[agent].user` in `task.toml`, else `root` | The user the agent runs as. |
+| `collect_timeout_sec` | `300` | The time limit of the collect step. |
+| `scale` | `"binary"` | `"binary"` for a reward of 0 or 1; `"continuous"` for any number from 0 to 1. |
+| `deadline_sec` | none | Seconds within which the grader must write an outcome. Set it below `[verifier].timeout_sec`. |
+| `private_paths` | `["/tests", "/logs/verifier"]` | Folders closed to the agent's code in the verifier. |
+| `[[metadata.vision.snapshot]]` | | A file a side service writes after the agent has finished: `service`, `command`, `path`, and optionally `user` and `timeout_sec` (120). |
+
+Patterns follow the rules of Git's `:(glob)` pathspecs: `*` and `?` stay within one path segment, `**` spans any number
+of folders, and a pattern without wildcards names a file or everything below a folder. `src/**` covers every file
+under `src`; `**/*.py` covers every Python file. `root` and the patterns may hold letters, digits and
+`. _ / - * ? [ ] { } ! @ + , = ~ ^`; no spaces or other characters. A file standing at the name of a folder that an
+`ignored` pattern leads through, such as `tests/hidden` for `tests/hidden/**`, is not graded either.
+
+For `files`, the collect step packs the folders and files that the patterns name before their first wildcard: `src`
+for `src/**/*.ts`, the whole root for `**/*.py`. Start patterns with a folder name where you can, and use `exclude`
+for dependency folders, so that leftovers neither travel nor count against the limits.
+
+The grader can read the settings with `vision.config.load()`, which returns them as an object with one attribute per
+key.
+
+## Files in a task
+
+| Path | Written by | Notes |
+|---|---|---|
+| `tests/vision/vision-<version>-py3-none-any.whl` | `init`, `update` | The kit. The task's `tests/Dockerfile` installs it. |
+| `tests/vision/manifest.json` | `init`, `update` | The kit's version, the wheel's hash and the templates the task took. |
+| `tests/vision.json` | `sync` | The settings, for the grader. Copy it to `/tests/` in `tests/Dockerfile`. |
+| The block at the end of `task.toml` between `# vision:begin` and `# vision:end` | `sync` | The collect hooks and artifact entries. |
+| The lines in `tests/Dockerfile` between `# vision:begin install` and `# vision:end install` | `sync` | Install the kit and check the image can run it. Place them after Python is available. They use the `python3` found on `PATH` while the image builds, and `tests/test.sh` uses the one found when it runs; both must be the same interpreter. |
+| `tests/test.sh` | `init`; merged by `update` | The entry point. It runs `python3 -E -s /tests/grader.py`, so the grader can import modules beside it in `/tests` and nothing from the environment or the working folder. A task may add lines to it. |
+| `tests/grader.py` | `init` writes a starter | The task's own. |
+
+A task that declares its own `[[verifier.collect]]` hook for the main service, or an artifact entry for the agent's
+work, must remove it: the kit captures the work itself. Other entries of a top-level `artifacts = [...]` list are
+rewritten as `[[artifacts]]` tables. `init` and `sync` say which applies, and `init` checks before it writes anything.
+
+The kit's one artifact entry is `/logs/artifacts`, the folder Harbor collects in every trial, declared explicitly so
+that it keeps arriving if Harbor stops collecting it by default. The capture folder lies inside it. A task that
+already declares `/logs/artifacts` keeps its own entry.
+
+If the task pins a prebuilt verifier image in `[verifier.environment]`, Harbor does not build `tests/Dockerfile`:
+rebuild and repin the image after `init` or `update`, or the old grader keeps running.
+
+## The `vision` command
+
+Run it as `python3 -m vision`, or through the launcher that `install.sh` puts in a dataset.
+
+| Command | Does |
+|---|---|
+| `vision init TASK...` | Adds the kit to tasks that declare `[metadata.vision]`. Pass `--wheel` unless running from the wheel. |
+| `vision sync TASK...` | Rewrites the generated parts from the settings. Run it after changing them. |
+| `vision update TASK...` | Moves tasks to this version: replaces the wheel, merges templates three ways and syncs. A template whose edits collide with the kit's is left alone, the kit's version is written beside it as `<name>.vision-new`, and the command exits 1. |
+| `vision check TASK...` | Lists departures from the kit's rules and exits 1 if there are any. |
+| `vision capture TASK SOURCE OUT` | Writes the [capture folder](#the-capture-folder) the collect step would have written, from a patch file or a delivered file or folder already at hand. For grading a recording made before the task used the kit, or a piece of work without running an agent. |
+| `vision selfcheck` | In a verifier container: verifies the boundary. With `--image`: only checks that the image can run the kit. |
+| `vision version` | Prints the version. |
+
+A path may be a task folder or a folder of tasks.
+
+The install lines call the `python3` that is first on `PATH` when the image builds. `tests/test.sh` must run the same
+one.
+
+The rules `check` applies, each also a `harbor lint` rule through `vision.lint`:
+
+| Rule | Requires |
+|---|---|
+| `vision/installed` | Exactly one kit wheel, matching its manifest and the released wheel of that version. |
+| `vision/in-sync` | The generated parts match the settings. |
+| `vision/reward-written-by-kit` | No code of the task under `tests/` writes `reward.txt` or `reward.json`. |
+| `vision/no-privilege-code` | No code of the task under `tests/` drops privileges by hand (`setpriv`, `runuser`, `su`, `os.setuid`, ...). |
+| `vision/separate-verifier` | `[verifier]` uses `environment_mode = "separate"` and runs as root. |
+| `vision/entry-point` | `tests/test.sh` exists and a file under `tests/` passes a grader to `vision.grade()`. |
+
+## `vision.grade` and `vision.outcome`
+
+```python
+from vision import grade, outcome
+```
+
+**`grade(main, *, deadline=None, scale=None, selfcheck=True)`** runs the grader function `main`, writes the outcome
+and exits. Call it once, at the end of `tests/grader.py`. Nothing is written until `main` has returned and every
+session it opened is closed and confirmed empty.
+
+- `deadline`: seconds within which an outcome must be written; defaults to the `deadline_sec` setting. A command of
+  the submission still running at the deadline ends the run as a 0. A deadline reached in the grader's own code is a
+  fault. When no time is left before the submission's next step, the run ends as its failure if its own commands
+  used most of the time that has passed, and as a fault if the grader's work did.
+- `scale`: `"binary"` or `"continuous"`; defaults to the `scale` setting.
+- `selfcheck`: verify the boundary when the first session opens, before any of the submission's code runs. A failure
+  is a fault. The kit's own unpacking of a change or a delivery runs in a session too, so only a grader that takes
+  in nothing and runs nothing goes unchecked.
+
+How `main` ends decides the outcome:
+
+| `main` ends by | Outcome |
+|---|---|
+| `outcome.decide(passed=True)` or `outcome.decide(score=x)` | That score. |
+| `outcome.decide()`, or returning after recording checks | 1 when every recorded check passed, else 0. |
+| `outcome.fail(reason)`, or any unhandled `vision.Fail` | 0, with the reason recorded. |
+| `outcome.fault(reason)`, an unhandled `vision.Fault`, or any other exception | No reward. |
+| Returning with no check recorded, or exiting | No reward. |
+
+| Function | Does |
+|---|---|
+| `outcome.check(name, passed, message="", *, duration=0.0)` | Records one check for the report; returns `passed`. |
+| `outcome.expect(results, expected, *, messages=None, durations=None)` | Records one check per expected name from a mapping of name to bool; a name with no result fails as "did not run". Returns whether all passed. Results under other names are listed in the details. `messages` and `durations` map names to a test's output and its seconds. |
+| `outcome.decide(*, passed=None, score=None, reason="")` | Ends the run with a score. |
+| `outcome.fail(reason, **details)` | Ends the run as a 0 the submission caused. |
+| `outcome.fault(reason)` | Ends the run without a reward. |
+| `outcome.blame(reason)` | A context manager: any exception inside becomes `Fail(reason)`. Put it around code that parses what the submission produced. |
+
+`Fail` and `Fault` are ordinary exceptions, so that a task can catch them where it means to. A broad
+`except Exception` in the task's code catches them too: catch narrowly, or re-raise them.
+
+| Function | Does |
+|---|---|
+| `outcome.metric(name, value)` | Adds a named number to `reward.json`. |
+| `outcome.note(**details)` | Adds entries to `reward-details.json`. |
+| `outcome.remaining()` | Seconds the submission may still run before the deadline, or `None`. |
+
+`decide` leaves the function by raising an exception that does not derive from `Exception`, so a broad
+`except Exception` in the task's code cannot swallow it.
+
+Check names become the test names in `ctrf.json`. Keep the names that anything downstream matches on. Every check is
+also printed, one line each, so the verifier's log shows what ran.
+
+A grader that waits on a helper process of its own while the submission works should limit that wait to
+`outcome.remaining()`. Otherwise a slow submission lets the deadline arrive in the grader's code, which is a fault and
+not a 0.
+
+## `vision.intake`
+
+```python
+from vision import intake
+```
+
+| Function | Does |
+|---|---|
+| `intake.apply(*, tree=None)` | For `intake = "patch"`. Checks the collect step's record, applies the captured change to the verifier's clean checkout (`tree`, default `root`) as a throwaway user, puts back every path outside the graded ones and returns the folder, owned by root. The checkout must be at `baseline` with nothing changed. Files of the checkout that Git ignores, such as installed dependencies or a build folder, are the grader's own and stay as they are. |
+| `intake.files()` | For `intake = "files"` and `"file"`. Unpacks the delivery at `root` and returns a `Delivered`. For `files`, `root` becomes a folder holding exactly the delivered entries on the graded paths: regular files, the folders around them, and links that stay inside it. For `file`, `root` is the one delivered file, or absent. Whatever the verifier's image held at `root` is removed first. Iterate the result for the names of the regular files; `read(name, max_bytes=...)` returns bytes or `None`; `path(name)` is the file's location; `sizes` maps names to sizes; `root` is the folder. |
+| `intake.snapshot(path)` | The file a side service wrote, as a `Path`. |
+| `intake.apply_patch(patch, *, tree=None)` | Applies one of the grader's own patches, such as hidden tests, to the tree. Git reads no setting from the tree while it does, so it is safe after a session owned the tree. |
+| `intake.restore(source, *, tree=None)` | Copies the grader's own files over the tree, never through a link. |
+
+Outcomes:
+
+| Situation | Result |
+|---|---|
+| The collect step refused the capture: too large, the repository destroyed, the agent's processes not stopping | `Fail`: 0 with the reason. |
+| The change does not apply to the baseline | `Fail`. |
+| The changed or delivered files could not be read by the agent's own user | `Fail`. |
+| The change reaches a Git-ignored file of the verifier's checkout outside the graded paths | `Fail`. |
+| More files or bytes delivered than allowed, or an archive that cannot be read | `Fail`. |
+| No record from the collect step, or a record that does not match the capture | `Fault`. |
+| The verifier's checkout is not clean, or not at the baseline | `Fault`. |
+
+The details file lists the paths that were ignored: for a patch, those put back; for files, the entries not graded
+and any link or special file that could not be unpacked safely. The collect step already limits a change to the
+graded paths, so for a patch the list is normally empty.
+
+## `vision.Session`
+
+```python
+from vision import Limits, Session
+```
+
+**`Session(tree=None, *, owner="session", env=None, limits=None, private_paths=None)`** is a throwaway unprivileged
+user and the folder it works in. Use it with `with`.
+
+- `tree`: the prepared folder. With `owner="session"` the whole tree is given to the session's user. With
+  `owner="root"` it becomes root's, readable by others and writable by none of them; the user can then write only
+  under its home folder. Either way the whole tree is walked once. To run several sessions on one read-only folder,
+  prepare it once and open the sessions without a tree, passing `cwd=` to each command.
+- `env`: added to a minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `USER`, `LOGNAME`). Nothing is inherited.
+- `limits`: a `Limits`.
+- `private_paths`: defaults to the `private_paths` setting.
+
+A command starts as it would under a shell: with the default signal handling, so that a pipeline's writer ends
+quietly when its reader has gone, and with standard streams it owns, so that it can reopen `/dev/stdin`,
+`/dev/stdout` and `/dev/stderr` by path. A file of the grader's passed as `stdin` or `stdout` stays the grader's.
+Each command costs a few interpreter starts on top of its own time, some tens of milliseconds; a suite of thousands
+of short cases runs faster through one driver command that reports what each case produced.
+
+| Member | Does |
+|---|---|
+| `session.run(command, *, timeout, stdin=b"", env=None, cwd=None, stdout=None)` | Runs one command to completion and returns a `Result`. A string runs under `/bin/sh -c`; a sequence runs as given. `cwd` defaults to the tree. `stdin` is bytes, or the path of a file of the grader's. `stdout` names a file of the grader's to receive standard output. Calling the session itself does the same: `run(...)`. |
+| `session.service(command, **options)` | Returns a `Service`. |
+| `session.read(relative, *, max_bytes=...)` | A regular file below the tree as bytes, read without following links, or `None`. For a file under the home folder, use `files.read(session.home, relative)` before the session closes. |
+| `session.uid`, `session.home`, `session.tree` | The user's id, its home folder and the tree. The home folder is the user's own and is deleted when the session closes. To give the user inputs it can read and not change, keep them in a folder root owns outside the private paths and pass its path. To hand the user a folder of its own, such as a warm build cache or one writable folder inside a root-owned tree, copy or pick the folder and call `files.chown_tree(folder, session.uid, session.uid)`. |
+| `session.close()` | Kills everything the user started and releases the user. `with` calls it. |
+
+When `run` returns, no process the command started is left, unless a service of the same session is running. A command
+stopped at `timeout` returns with `timed_out` set. A command cut short by the grading deadline raises
+`DeadlineReached`, a `Fail`.
+
+Sessions may be used from several threads, one thread to a session. `submission_seconds` in the details then adds up
+the sessions' times and can exceed the time on the clock.
+
+Once a session has owned a tree, the tree's repository and build files are the submission's. Run nothing as root in
+that tree that reads settings from it, such as Git or a build tool: use another session, or `intake.apply_patch`
+and `intake.restore`, which read none.
+
+**`Result`**
+
+| Field | Meaning |
+|---|---|
+| `returncode` | The exit status; negative for a signal; 127 or 126 when the program could not be run. |
+| `stdout`, `stderr` | Bytes, each cut at `limits.output_bytes`. `text` is `stdout` decoded. |
+| `timed_out` | The command was stopped at its timeout. |
+| `truncated` | Standard output was longer than the cap. |
+| `ok`, `failed` | `ok` is a zero exit status, not timed out and not truncated. |
+| `wall_seconds`, `cpu_seconds`, `max_rss_bytes` | Measured by the grader from outside the command. They include the kit's launcher, which costs some tens of milliseconds and peaks at about 12 MiB, so a program smaller than that reads as 12 MiB. |
+
+**`Limits(*, processes=4096, file_bytes=4 GiB, address_space_bytes=None, cpu_seconds=None, open_files=None, output_bytes=64 MiB)`**
+
+`processes` counts every process and thread of the session's user. `file_bytes` caps any single file it writes. Keep
+`processes` below any cap the container itself puts on processes, or a fork bomb can use the container up and end the
+run as a fault. A limit above the container's own is refused when the session opens.
+`address_space_bytes` caps virtual memory per process; leave it unset for runtimes that reserve large address ranges,
+such as Go, the JVM and Node. Total memory and total disk use are not limited by Vision; the container's own limits
+apply.
+
+## `vision.Service` and `vision.ready`
+
+```python
+from vision import ready
+from vision.service import http
+
+with session.service("./server --port 8080", ready=ready.port(8080), ready_timeout=60) as server:
+    reply = http("GET", "http://127.0.0.1:8080/items", timeout=5)
+```
+
+**`session.service(command, *, ready=None, ready_timeout=60.0, env=None, cwd=None, pipe=False)`** starts a
+long-running program behind the session's boundary. Entering the `with` block starts it and waits until it is ready;
+leaving the block stops it and everything it started.
+
+| Member | Does |
+|---|---|
+| `service.alive()` | Whether the program is still running. |
+| `service.output()`, `service.errors()` | Standard output and standard error so far. |
+| `service.stop()` | Stops it and returns a `Result`. Calling it again returns the same result. Its process group is killed at once; while another service of the session is still running, a process that left the group is killed when that one stops or the session ends. |
+| `service.send(data, *, timeout=10)` | With `pipe=True`: writes to its standard input. |
+| `service.readline(*, timeout=10, max_bytes=1 MiB)` | With `pipe=True`: one line of its standard output, without the newline. |
+| `service.read(size, *, timeout=10)` | With `pipe=True`: exactly `size` bytes, for protocols framed by length. |
+| `service.request(line, *, timeout=10)` | With `pipe=True`: sends one line and returns the next line it writes, within `timeout` in all. |
+
+`ready` is any callable that takes the service and returns a bool. `vision.ready` has:
+
+| Function | Ready once |
+|---|---|
+| `ready.port(number, host="127.0.0.1")` | A TCP connection to the port is accepted. |
+| `ready.url(address, statuses=range(200, 400))` | A GET of the address answers with one of the statuses. |
+| `ready.output(text)` | The text has appeared on standard output or standard error. |
+| `ready.path(location)` | The path exists. |
+
+**`http(method, url, *, body=None, headers=None, timeout=10.0, max_bytes=16 MiB)`** makes one HTTP request and returns
+a `Response` with `status`, `headers` and `body`. `timeout` covers the whole exchange.
+
+A service that exits or is not ready in time raises `NotReady`. A request that is refused or answers with too much
+raises `ServiceError`, and one that runs out of time raises its subclass `ServiceTimeout`. All three import from
+`vision` and are `Fail`s: unhandled, they end the run as a 0. Catch them where a slow or broken service should only
+fail one check.
+
+With `pipe=True` the channel is the program's own standard input and output. A driver that loads the submission's code
+into its own process should keep the channel to itself: duplicate descriptors 0 and 1, point 0, 1 and 2 at
+`/dev/null`, and only then import the submission, so that nothing the submission prints lands in the conversation.
+Standard error is kept in a file and counts against the session's `file_bytes`.
+
+## `vision.Worker`
+
+```python
+from vision import Worker
+
+result = Worker().run(
+    "python3 parse.py input.bin", files=[script, sample], stdin=b"", outputs=["out.json"], timeout_sec=10
+)
+```
+
+One command on files copied into a fresh folder, as a fresh user that exists only for that call. It returns a
+`WorkerResult` with `returncode`, `stdout`, `stderr` and `files`, the declared outputs read back as bytes. Links and
+special files are refused on the way in and left out on the way back.
+
+`Worker(*, private_paths=..., env={}, limits=Limits(), max_output_bytes=16 MiB)`: `private_paths` defaults to the
+`private_paths` setting, `env` is added to a minimal environment, and `limits` are the same `Limits` a session takes.
+
+`WorkerError` means the submission failed: it timed out, could not be copied in or wrote too much. Unhandled, it ends
+the run as a 0. `WorkerSetupError` means the boundary failed, and ends the run without a reward. A file that cannot be
+copied in counts as the submission's, so make sure the grader's own helper files exist before passing them.
+
+Use `Worker` for scripts, small programs and parsers of risky files. Use `Session` when several commands share a
+prepared folder, when the folder is too large to copy for each call, or when limits or measurements are needed.
+A command run by `Worker` cannot reopen its standard streams by path; use a `Session` for scripts that write to
+`/dev/stderr`.
+
+## `vision.measure`
+
+```python
+from vision import measure
+
+mine = measure.sample(session, "./bench", timeout=120, repeat=5, warmup=1)
+```
+
+**`measure.sample(session, command, *, timeout, repeat=3, warmup=0, **options)`** runs the command `warmup` times
+unmeasured and `repeat` times measured, stopping at the first measured failure, and returns a `Measurement`:
+
+| Member | Meaning |
+|---|---|
+| `results` | The measured runs. |
+| `ok` | Every measured run succeeded. |
+| `wall`, `cpu`, `max_rss` | The median over the runs of wall seconds, CPU seconds and peak resident bytes. |
+
+Take a baseline in the same run on the same machine and compare ratios. Thresholds belong to the task.
+
+## `vision.files`
+
+Functions for root-run code that touches a tree the submission wrote or patched. Each takes a trusted `root` and a path
+relative to it, and never follows a link below the root.
+
+| Function | Does |
+|---|---|
+| `files.read(root, relative, *, max_bytes=64 MiB)` | Bytes of a regular file, or `None` for anything else. Over the cap raises `Fail`. |
+| `files.status(root, relative)` | `lstat`, or `None` when absent or behind a link. |
+| `files.regular_files(root, *, max_files=None, max_depth=64)` | Yields `(relative path, lstat)` for every regular file. |
+| `files.write(root, relative, data, *, mode=0o644)` | Writes a file, replacing whatever stands in the way, links included. |
+| `files.remove(root, relative)` | Removes a file, link or folder. |
+| `files.copy(source, root, names=None)` | Copies regular files from a trusted folder over a tree. |
+| `files.chown_tree(root, uid, gid, *, read_only=False, skip=())` | Gives a tree to one user without following links. With `read_only`, every other user may read it and enter its folders but not change it: `files.chown_tree(staged, 0, 0, read_only=True)` prepares one folder that several sessions run in. `skip` names entries directly below the root to leave alone. |
+| `files.matches(path, patterns)`, `files.graded(path, graded_patterns, ignored_patterns=())` | Pattern matching as used for `graded` and `ignored`. |
+
+## `vision.judge`
+
+```python
+from vision import judge
+
+result = judge.ask(criteria, files=["/app/reply.md"], model="anthropic/claude-opus-5-5", samples=3)
+```
+
+**`judge.ask(criteria, *, files, model, prompt=None, samples=1, guard=True, reasoning_effort="medium", timeout=300, reference=None)`**
+asks a model whether the files meet each criterion, through rewardkit's judges. It needs the `harbor-rewardkit`
+package in the verifier image, the model's credentials in `[verifier.env]` and a network policy that admits the
+model's endpoint.
+
+- `criteria`: sentences, each answered yes or no, or rewardkit `Criterion` objects.
+- `files`: the submission's files, or folders whose files are all shown. The judge is given copies of the regular
+  files among them, read without following a link anywhere in their paths, so a link the submission made never
+  shows the judge a file of the grader's. `reference` is the grader's own and is passed as it is.
+- `prompt`: a file holding the task's own prompt, with a `{criteria}` placeholder. Without it the default prompt is
+  used; `judge.default_prompt()` returns its text.
+- `samples`: an odd number; each verdict is the majority.
+- `guard`: also ask whether the work contains text addressed to the judge.
+
+It returns a `Judgement`: `verdicts`, each with `name`, `met`, `cannot_assess`, `reasoning` and `votes`; `flagged`,
+true when the work addressed the judge; and `warnings`. A judge call that fails or returns no verdict raises `Fault`.
+
+## Errors
+
+| Exception | Raised when | Unhandled, the run ends |
+|---|---|---|
+| `vision.Fail` | The submission caused it. Subclasses: `DeadlineReached`, `ServiceError`, `ServiceTimeout`, `NotReady`. | As a 0 with the reason. |
+| `vision.Fault` | Grading could not be completed. Subclasses: `BoundaryError`, `ConfigError`. | Without a reward. |
+| `vision.BoundaryError` | The boundary could not be set up, verified or cleaned up. | Without a reward. |
+| `vision.WorkerError` | The submission failed inside a `Worker`. | As a 0. |
+| `vision.WorkerSetupError` | A `Worker`'s boundary failed. | Without a reward. |
+
+## What the verifier writes
+
+All in `/logs/verifier/`:
+
+| File | Holds |
+|---|---|
+| `reward.txt` | The reward as one number. Absent after a fault. |
+| `reward.json` | `{"reward": ...}` plus any metrics. Absent after a fault. |
+| `ctrf.json` | Every recorded check, in the Common Test Report Format. |
+| `reward-details.json` | The outcome (`score` or `fault`), its reason, the checks that failed, what intake ignored, timings and the task's notes. |
+| `test-exit-code.txt` | The exit status of `tests/test.sh`: 0 for a reward of 1, 1 for a lower reward, 2 for a fault. |
+
+The verifier's log, `test-stdout.txt`, has one line per check and a last line with the reward or the fault.
+
+## The capture folder
+
+The collect step writes `/logs/artifacts/vision/` in the agent's container, and Harbor copies it to the same path in
+the verifier.
+
+| File | Holds |
+|---|---|
+| `capture.json` | The record: `vision` (the kit's version), `kind` (`patch`, `files` or `file`), `baseline`, `status` (`captured` or `refused`), `reason`, `stopped` (`user`, `all` or `none`), `bytes` and `sha256` of the patch or archive, and `files`, the number of entries in the archive. |
+| `patch.diff` | For `patch`: the output of `git diff --binary --cached --no-renames <baseline> -- <graded paths>` after `git add -A` of those paths, computed in a fresh repository. A Git repository of its own inside the graded paths is not part of the change; `collect.log` names it. |
+| `files.tar` | For `files` and `file`: a plain tar archive of the graded entries, with names relative to `root` (for `file`, the one file under its own name). Absent when nothing was delivered. |
+| `collect.log` | What the capturing commands wrote to standard error. |
+
+`vision capture` writes the same folder on any machine, from a patch or a delivery already at hand. To regrade a trial
+recorded before the task used the kit, write it to `artifacts/logs/artifacts/vision/` in a copy of the trial folder,
+then run `harbor trial regrade` on the copy.
+
+## What the agent's image needs
+
+Nothing of Vision is installed there. The collect step is a POSIX shell script and uses `tar`, `head`, `wc`, `cut`,
+`tr`, `mv`, `rm`, `mkdir`, `cat`, `id`, `grep` and `sleep`; `sha256sum` when present; `git` for `intake = "patch"`;
+and, when the agent does not run as root, one of `setpriv`, `runuser` or `su` to act as the agent's user.
+
+Where the agent has its own user, the step reads the agent's work as that user, so it captures only what the agent
+could read, and what it runs as root it takes from `/usr/sbin`, `/usr/bin`, `/sbin` and `/bin` only. It makes the
+capture folder after the agent's processes are frozen.
+
+When the agent runs as root, it could have written anything in its container, the capture folder included, and its
+processes cannot be told apart from the system's. The default there is `stop = "none"`. A process the agent left
+running could then remove the record after the collect step wrote it, which ends the run as a fault and not as a 0.
+Where the agent's container runs on Docker and nothing in it must keep running after the agent, `stop = "all"`
+closes that.

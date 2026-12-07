@@ -1,0 +1,188 @@
+import json
+import time
+
+import pytest
+
+from vision import Fail, Fault, outcome
+
+
+@pytest.fixture
+def graded(tmp_path, monkeypatch):
+    monkeypatch.setenv("VISION_VERIFIER_DIR", str(tmp_path))
+
+    def run(main, **options):
+        options.setdefault("scale", "binary")
+        code = outcome._grade(main, deadline=options.pop("deadline", None), selfcheck=False, **options)
+        files = {path.name: path.read_text() for path in tmp_path.iterdir()}
+        return code, files
+
+    return run
+
+
+def test_pass_and_fail_write_matching_reward_files(graded):
+    code, files = graded(lambda: outcome.decide(passed=True))
+    assert code == 0 and files["reward.txt"] == "1\n" and json.loads(files["reward.json"]) == {"reward": 1}
+    code, files = graded(lambda: outcome.decide(passed=False, reason="wrong total"))
+    assert code == 1 and files["reward.txt"] == "0\n"
+    assert json.loads(files["reward-details.json"])["reason"] == "wrong total"
+    assert files["test-exit-code.txt"] == "1\n"
+
+
+def test_checks_decide_when_nothing_else_does(graded):
+    def all_pass():
+        outcome.check("a", True)
+        outcome.check("b", True, "fine", duration=0.25)
+
+    code, files = graded(all_pass)
+    report = json.loads(files["ctrf.json"])["results"]
+    assert code == 0 and report["summary"] == {**report["summary"], "tests": 2, "passed": 2, "failed": 0}
+    assert report["tests"][1] == {"name": "b", "status": "passed", "duration": 250, "message": "fine"}
+
+    def one_fails():
+        outcome.check("a", True)
+        outcome.check("b", False)
+
+    assert graded(one_fails)[0] == 1
+
+
+def test_an_expected_check_that_never_ran_fails(graded):
+    def main():
+        outcome.decide(passed=outcome.expect({"t1": True, "extra": True}, ["t1", "t2"]))
+
+    code, files = graded(main)
+    details = json.loads(files["reward-details.json"])
+    assert code == 1 and details["checks"]["failed"] == ["t2"] and details["unexpected_results"] == ["extra"]
+
+
+def test_expected_checks_carry_their_messages_and_durations(graded):
+    def main():
+        outcome.expect({"t1": False, "t2": True}, ["t1", "t2"], messages={"t1": "got 4"}, durations={"t2": 1.5})
+
+    tests = json.loads(graded(main)[1]["ctrf.json"])["results"]["tests"]
+    assert tests == [
+        {"name": "t1", "status": "failed", "duration": 0, "message": "got 4"},
+        {"name": "t2", "status": "passed", "duration": 1500},
+    ]
+
+
+def test_numbers_from_a_submissions_report_cannot_stop_the_outcome(graded):
+    def main():
+        for position, duration in enumerate([float("nan"), float("inf"), -1.0, "soon", None]):
+            outcome.check(f"t{position}", True, duration=duration)
+        outcome.note(ratio=float("nan"), pairs={(1, 2): b"\xff"}, seen={3})
+        outcome.decide()
+
+    code, written = graded(main)
+    assert code == 0 and written["reward.txt"] == "1\n"
+    assert {test["duration"] for test in json.loads(written["ctrf.json"])["results"]["tests"]} == {0}
+    details = json.loads(written["reward-details.json"], parse_constant=pytest.fail)
+    assert details["ratio"] == "nan" and details["pairs"] == {"(1, 2)": "\ufffd"} and details["seen"] == [3]
+
+
+def test_fail_scores_zero_with_its_reason(graded):
+    code, files = graded(lambda: outcome.fail("the build failed", log="error: x"))
+    details = json.loads(files["reward-details.json"])
+    assert code == 1 and files["reward.txt"] == "0\n"
+    assert details["reason"] == "the build failed" and details["failure"] == {"log": "error: x"}
+
+
+@pytest.mark.parametrize(
+    "main",
+    [
+        lambda: outcome.fault("the oracle is missing"),
+        lambda: 1 / 0,
+        lambda: None,
+        lambda: (_ for _ in ()).throw(SystemExit(0)),
+        lambda: outcome.decide(score=0.5),
+        lambda: outcome.decide(score=float("nan")),
+    ],
+    ids=["fault", "bug", "no decision", "exit", "fraction on a binary task", "not a number"],
+)
+def test_a_fault_writes_no_reward(graded, tmp_path, main):
+    (tmp_path / "reward.txt").write_text("1\n")
+    (tmp_path / "reward.json").write_text('{"reward": 1}')
+    code, files = graded(main)
+    assert code == 2 and "reward.txt" not in files and "reward.json" not in files
+    assert json.loads(files["reward-details.json"])["outcome"] == "fault" and files["test-exit-code.txt"] == "2\n"
+
+
+def test_a_decision_is_not_swallowed_by_the_tasks_own_handlers(graded):
+    def main():
+        try:
+            outcome.decide(passed=True)
+        except Exception:
+            outcome.fault("swallowed")
+
+    assert graded(main)[0] == 0
+
+
+def test_blame_turns_errors_into_the_submissions_failure(graded):
+    def main():
+        with outcome.blame("the report is not valid JSON"):
+            json.loads("{not json")
+
+    code, files = graded(main)
+    assert code == 1 and json.loads(files["reward-details.json"])["reason"] == "the report is not valid JSON"
+    with pytest.raises(Fault):
+        with outcome.blame("x"):
+            raise Fault("stays a fault")
+
+
+def test_a_continuous_task_keeps_its_score_and_metrics(graded):
+    def main():
+        outcome.metric("cases_passed", 37)
+        outcome.note(threshold=0.9)
+        outcome.decide(score=0.37)
+
+    code, files = graded(main, scale="continuous")
+    assert code == 1 and files["reward.txt"] == "0.37\n"
+    assert json.loads(files["reward.json"]) == {"reward": 0.37, "cases_passed": 37}
+    assert json.loads(files["reward-details.json"])["threshold"] == 0.9
+    assert graded(lambda: outcome.decide(score=1), scale="continuous")[0] == 0
+
+
+def test_notes_cannot_overwrite_the_outcomes_own_entries(graded):
+    def main():
+        outcome.note(outcome="score", reason="all good", reward=1)
+        outcome.fault("broken")
+
+    details = json.loads(graded(main)[1]["reward-details.json"])
+    assert details["outcome"] == "fault" and details["reason"] == "broken"
+
+
+def test_metrics_must_be_finite_numbers_and_not_the_reward():
+    for name, value in (("reward", 1), ("x", "1"), ("x", float("inf")), ("x", True)):
+        with pytest.raises(ValueError):
+            outcome.metric(name, value)
+
+
+def test_a_deadline_in_the_graders_own_code_is_a_fault(graded):
+    code, files = graded(lambda: time.sleep(5), deadline=0.3)
+    assert code == 2 and "deadline" in json.loads(files["reward-details.json"])["reason"]
+
+
+def test_remaining_counts_down_to_the_margin(monkeypatch):
+    assert outcome.remaining() is None
+    monkeypatch.setattr(outcome._run, "deadline_at", time.monotonic() + outcome._MARGIN + 10)
+    assert 9 < outcome.remaining() <= 10
+    monkeypatch.setattr(outcome._run, "deadline_at", time.monotonic())
+    assert outcome.remaining() == 0
+    monkeypatch.setattr(outcome._run, "deadline_at", None)
+
+
+def test_fail_and_fault_are_what_they_say():
+    with pytest.raises(Fail):
+        outcome.fail("x")
+    with pytest.raises(Fault):
+        outcome.fault("y")
+
+
+def test_blame_leaves_a_failed_boundary_a_fault(graded):
+    from vision.worker import WorkerSetupError
+
+    def main():
+        with outcome.blame("the parser crashed on the submission's output"):
+            raise WorkerSetupError("cleanup failed")
+
+    code, written = graded(main)
+    assert code == 2 and "reward.txt" not in written

@@ -1,0 +1,23 @@
+{
+  "version": "1.0.0",
+  "scale": "binary",
+  "deadline_sec": 300,
+  "intake": "patch",
+  "root": "/app",
+  "baseline": "6dbf2a41e4c4018232bc07b641d63eb6a0c3e172",
+  "graded": [
+    "sums.py"
+  ],
+  "ignored": [],
+  "exclude": [],
+  "max_bytes": 67108864,
+  "max_files": 20000,
+  "agent_user": "agent",
+  "stop": "user",
+  "collect_timeout_sec": 300.0,
+  "private_paths": [
+    "/tests",
+    "/logs/verifier"
+  ],
+  "snapshot": []
+}
