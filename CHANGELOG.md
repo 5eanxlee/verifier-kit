@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.2.0 (2026-12-08)
+
+- The new setting `isolation = "namespaces"` gives each session its own temporary folders, shared memory, message
+  queues, view of the running processes and loopback network, so that two sessions open at the same time share
+  none of them. `Session` takes `share=` for folders under `/tmp` that it must still see, and `network="shared"`
+  for a server the grader has to reach. The mode needs a verifier with `SYS_ADMIN`, `NET_ADMIN` and
+  `apparmor:unconfined`, which `verify sync` grants in `tests/docker-compose.yaml`; the new rule
+  `verifier-kit/isolation` checks it. The default, `"users"`, is unchanged.
+- A session's home is now `/run/verifier-kit/<uid>/home`. Every folder above it can be listed by the session's
+  user, so a program that reads each folder of its own path, as some glob implementations do, works under the
+  home. It was under folders the user could pass through but not list.
+- The documents now say what sessions open at the same time share without namespaces, that `run_as` sets
+  `LANG=C.UTF-8` and what that means for a program such as `initdb`, and how to read a tree that may hold links
+  without following them.
+- An error while a session's folders are removed ends the run without a reward, as other failures to close do.
+
 ## 2.1.0 (2026-12-08)
 
 - A run that reaches its deadline scores 0, whichever code was running, and the reason says which. The new setting

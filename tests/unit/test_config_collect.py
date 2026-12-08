@@ -31,6 +31,7 @@ def test_defaults_follow_the_agents_user():
         {"scale": "likert"},
         {"on_deadline": "fault"},
         {"allow_symlinks": "no"},
+        {"isolation": "containers"},
         {"stop": "user"},
         {"colour": "blue"},
         {"private_paths": ["/"]},

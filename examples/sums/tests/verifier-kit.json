@@ -1,5 +1,5 @@
 {
-  "version": "2.1.0",
+  "version": "2.2.0",
   "scale": "binary",
   "deadline_sec": 300,
   "on_deadline": "zero",
@@ -16,6 +16,7 @@
   "max_files": 20000,
   "agent_user": "agent",
   "stop": "user",
+  "isolation": "users",
   "collect_timeout_sec": 300.0,
   "private_paths": [
     "/tests",

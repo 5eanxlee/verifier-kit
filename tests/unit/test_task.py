@@ -147,6 +147,34 @@ def test_privilege_code_is_looked_for_where_grading_runs(folder, wheel):
     assert found == {("tests/db.sh", 1), ("tests/db.sh", 2), ("tests/deploy.py", 1), ("tests/deploy.py", 4)}
 
 
+def test_a_task_that_asks_for_namespaces_gets_the_verifiers_compose_file(folder, wheel):
+    tasks.init(folder, wheel)
+    compose = folder / "tests" / "docker-compose.yaml"
+    assert not compose.exists() and check.run(folder) == []
+    toml = folder / "task.toml"
+    toml.write_text(toml.read_text().replace('intake = "patch"', 'intake = "patch"\nisolation = "namespaces"'))
+    assert {item.rule for item in check.run(folder)} == {"verifier-kit/in-sync", "verifier-kit/isolation"}
+    assert "tests/docker-compose.yaml" in tasks.sync(folder) and check.run(folder) == []
+    assert all(word in compose.read_text() for word in ("SYS_ADMIN", "NET_ADMIN", "apparmor:unconfined"))
+
+    # A compose file of the task's own is left alone, and is asked for the same privileges.
+    compose.write_text("services:\n  main:\n    cap_add:\n      - SYS_ADMIN\n  db:\n    image: postgres\n")
+    assert tasks.sync(folder) == [] and [item.rule for item in check.run(folder)] == ["verifier-kit/isolation"]
+    compose.write_text(compose.read_text() + "  # NET_ADMIN and apparmor:unconfined are still missing\n")
+    assert [item.rule for item in check.run(folder)] == ["verifier-kit/isolation"]
+    compose.write_text("services:\n  main:\n    privileged: true\n")
+    assert check.run(folder) == []
+
+    # Without the setting, the generated file has no reason to stay.
+    compose.unlink()
+    tasks.sync(folder)
+    toml.write_text(toml.read_text().replace('isolation = "namespaces"\n', ""))
+    tasks.sync(folder)
+    assert [(item.rule, item.file) for item in check.run(folder)] == [
+        ("verifier-kit/isolation", "tests/docker-compose.yaml")
+    ]
+
+
 def test_update_replaces_untouched_templates_and_merges_edited_ones(folder, wheel, monkeypatch):
     tasks.init(folder, wheel)
     old = "#!/bin/sh\n# entry\nexec python3 -I /tests/grader.py\n"

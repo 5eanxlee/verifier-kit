@@ -15,6 +15,10 @@ tools/build.sh                   # dist/verifier_kit-<version>-py3-none-any.whl
 The boundary tests create users, kill processes by user and change file ownership, so they run only where
 `VERIFIER_KIT_TEST_CONTAINER=1` says the container may be used up. `tools/test.sh` sets that.
 
+`tools/test.sh` runs the suite in a container as Harbor starts one, then the tests of sessions in namespaces in a
+second container with the privileges that mode needs. `NAMESPACES=1 tools/test.sh tests/boundary/test_namespaces.py`
+runs chosen tests in the second kind.
+
 ## The documentation site
 
 The site is built from `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md` and `docs/` whenever `main` changes; nothing

@@ -72,6 +72,8 @@ For code run through `Worker`, `Session` or `Service`, in a separate verifier co
   of that session is running;
 - nothing it left in the shared temporary folders, and none of its System V IPC objects, outlives the session, so a
   later session finds nothing of an earlier one;
+- with `isolation = "namespaces"`, it shares no temporary folder, IPC object, process list or loopback network
+  with a session open at the same time;
 - if any of this cannot be established or cleaned up, the run ends without a reward.
 
 `tests/boundary/test_cheats.py` holds a set of cheating submissions. Each one earns nothing behind the boundary, and
@@ -97,8 +99,8 @@ offline.
 
 ```bash
 tools/build.sh                                               # writes dist/verifier_kit-<version>-py3-none-any.whl
-uv tool install dist/verifier_kit-2.1.0-py3-none-any.whl     # provides the verify command
-verify init path/to/task --wheel dist/verifier_kit-2.1.0-py3-none-any.whl
+uv tool install dist/verifier_kit-2.2.0-py3-none-any.whl     # provides the verify command
+verify init path/to/task --wheel dist/verifier_kit-2.2.0-py3-none-any.whl
 verify check path/to/task
 ```
 

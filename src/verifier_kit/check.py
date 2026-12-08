@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from verifier_kit import config
+from verifier_kit import config, namespaces
 from verifier_kit import task as tasks
 
 __all__ = ["RULES", "Finding", "Rule", "run"]
@@ -186,6 +186,25 @@ def separate_verifier(task: Path) -> list[Finding]:
     return findings
 
 
+def isolation(task: Path) -> list[Finding]:
+    name = "verifier-kit/isolation"
+    compose = task / tasks.COMPOSE
+    text = compose.read_text() if compose.is_file() else ""
+    if config.from_task(task).isolation != "namespaces":
+        if text.startswith(namespaces.MARK):
+            return [
+                Finding(
+                    name, 'it was generated for isolation = "namespaces", which is not set; remove it', tasks.COMPOSE
+                )
+            ]
+        return []
+    said = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+    if re.search(r"privileged:\s*true", said) or all(word in said for word in namespaces.NEEDS):
+        return []
+    needs = ", ".join(namespaces.NEEDS)
+    return [Finding(name, f"it must give the verifier's main service {needs}; run `verify sync`", tasks.COMPOSE)]
+
+
 def entry_point(task: Path) -> list[Finding]:
     name = "verifier-kit/entry-point"
     if not (task / "tests" / "test.sh").is_file():
@@ -219,6 +238,11 @@ RULES = (
     ),
     Rule("verifier-kit/separate-verifier", "The verifier runs as root in its own container.", separate_verifier),
     Rule("verifier-kit/entry-point", "tests/test.sh runs the file that calls verifier_kit.grade().", entry_point),
+    Rule(
+        "verifier-kit/isolation",
+        'With isolation = "namespaces", the verifier is given the privileges that namespaces need.',
+        isolation,
+    ),
 )
 
 

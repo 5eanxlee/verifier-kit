@@ -22,6 +22,7 @@ import os
 import resource
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from verifier_kit import files, leftovers, outcome
+from verifier_kit import files, leftovers, namespaces, outcome
 from verifier_kit._vendor.rewardkit import sandbox
 from verifier_kit.errors import BoundaryError, DeadlineReached, Fault
 
@@ -40,7 +41,10 @@ __all__ = ["DeadlineReached", "Limits", "Result", "Session"]
 
 _SHELL = "/bin/sh"
 _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Each session's folders of root's are here: every user may list the way to its home, and only root may change it.
+_HOMES = Path("/run/verifier-kit")
 _KILL_SECONDS = 30.0
+_DISCARD_SECONDS = 600.0
 _SWEEP_SECONDS = 5.0
 _REAP_SECONDS = 5.0
 
@@ -149,6 +153,15 @@ class Session:
     grader. ``private_paths`` are closed to every other user before anything
     runs.
 
+    In a task that sets ``isolation = "namespaces"`` the session also has its
+    own temporary folders, shared memory, message queues, view of the running
+    processes and loopback network, so that it shares none of them with a
+    session open at the same time. ``share`` names folders under ``/tmp``,
+    ``/var/tmp``, ``/run/lock`` or ``/dev/shm`` that it must see as the grader
+    does; the tree is always seen. ``network="shared"`` leaves it on the
+    container's network, for a server the grader has to reach or a service of
+    the grader's that it has to reach.
+
     Open it with ``with``. Closing kills everything the user started and
     confirms it is gone, then removes what the user still owns in the shared
     temporary folders and its System V IPC objects, so that nothing passes from
@@ -165,14 +178,21 @@ class Session:
         env: Mapping[str, str] | None = None,
         limits: Limits | None = None,
         private_paths: Sequence[str | os.PathLike[str]] | None = None,
+        network: str | None = None,
+        share: Sequence[str | os.PathLike[str]] = (),
     ) -> None:
         if owner not in ("session", "root"):
             raise ValueError("owner is 'session' or 'root'")
+        if network not in (None, "private", "shared"):
+            raise ValueError("network is 'private' or 'shared'")
         self.tree = Path(tree) if tree is not None else None
         self.owner = owner
         self.limits = limits or Limits()
         self._env = dict(env or {})
         self._private = tuple(Path(path) for path in (private_paths or _default_private()))
+        self.network = network
+        self._share = tuple(share)
+        self._space: namespaces.Space | None = None
         self._stack: ExitStack | None = None
         self._services: set[Any] = set()
         self.uid = -1
@@ -192,9 +212,17 @@ class Session:
         try:
             owners = {sandbox._secure_directory(path, 0o700) for path in self._private}
             self.uid, self._call_dir = stack.enter_context(sandbox._fresh_uid(owners))
-            self.home = self._call_dir / "home"
-            sandbox._mkdir(self.home, 0o700)
+            base = _base(self.uid)
+            stack.callback(_discard, self.uid)
+            self.home = base / "home"
+            os.mkdir(self.home, 0o700)
             os.chown(self.home, self.uid, self.uid)
+            if _settings().isolation == "namespaces":
+                shared = [*self._share, *([] if self.tree is None else [self.tree])]
+                self._space = namespaces.open_space(base, own_network=self.network != "shared", shared=shared)
+                stack.callback(self._space.close)
+            elif self.network == "private":
+                raise BoundaryError('a network of its own needs isolation = "namespaces" in the task\'s settings')
             if self.tree is not None:
                 if self.owner == "session":
                     files.chown_tree(self.tree, self.uid, self.uid)
@@ -234,8 +262,8 @@ class Session:
                     leftovers.remove(self.uid, keep=() if self.tree is None else (self.tree,))
             finally:
                 stack.close()
-        except sandbox.WorkerSetupError as exc:
-            raise BoundaryError(str(exc)) from exc
+        except (sandbox.WorkerSetupError, OSError, subprocess.SubprocessError) as exc:
+            raise BoundaryError(f"a session could not be closed: {exc}") from exc
         if not dead:
             raise BoundaryError("the session's processes could not be stopped; discard the container")
 
@@ -376,19 +404,26 @@ class Session:
         )
         settings.seek(0)
         directory = Path(cwd) if cwd is not None else (self.tree or self.home)
+        bootstrap = [sys.executable, "-I", "-S", "-c", sandbox._BOOTSTRAP, str(settings.fileno())]
+        identity: dict[str, Any]
+        handed: tuple[int, ...] = (ready.fileno(), settings.fileno())
+        if self._space is None:
+            identity = {"user": self.uid, "group": self.uid, "extra_groups": [], "cwd": directory}
+        else:
+            handed += self._space.entries
+            # The command starts as root for as long as it takes to enter the namespaces, and gives root up there.
+            bootstrap = self._space.enter(self.uid, directory, bootstrap[1:])
+            identity = {"cwd": "/"}
         try:
             process = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", sandbox._BOOTSTRAP, str(settings.fileno())],
+                bootstrap,
                 stdin=stdin,
                 stdout=stdout,
                 stderr=stderr,
-                user=self.uid,
-                group=self.uid,
-                extra_groups=[],
+                **identity,
                 start_new_session=True,
                 close_fds=True,
-                pass_fds=(ready.fileno(), settings.fileno()),
-                cwd=directory,
+                pass_fds=handed,
                 env={},
                 umask=0o022,
             )
@@ -402,10 +437,60 @@ def _out_of_time() -> Exception:
     return DeadlineReached("the grading deadline was reached before the submission could finish")
 
 
-def _default_private() -> tuple[str, ...]:
+def _settings() -> Any:
     from verifier_kit import config
 
-    return config.load(required=False).private_paths
+    return config.load(required=False)
+
+
+def _default_private() -> tuple[str, ...]:
+    return _settings().private_paths
+
+
+def _base(uid: int) -> Path:
+    """A folder of root's for one session's home, new and empty.
+
+    Every folder on the way to it may be listed by any user, since a program
+    may read each folder of its own path, and none may be changed by the
+    session's user, so the path to the home always leads to the home.
+    """
+    os.makedirs(_HOMES, mode=0o755, exist_ok=True)
+    kept = os.lstat(_HOMES)
+    if not stat.S_ISDIR(kept.st_mode) or kept.st_uid != 0:
+        raise BoundaryError(f"{_HOMES} is not a folder of root's")
+    os.chmod(_HOMES, 0o755)
+    # A session with this number that was cut short may have left its folder.
+    _discard(uid)
+    base = _HOMES / str(uid)
+    os.mkdir(base, 0o755)
+    os.chmod(base, 0o755)
+    return base
+
+
+def _discard(uid: int) -> None:
+    """Remove a session's folder of root's and all it holds, however deep the user nested it."""
+    try:
+        parent = os.open(_HOMES, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    try:
+        # rm is not limited by the tree's depth, and it starts in the open folder, whatever its path has become.
+        subprocess.run(
+            ["rm", "-rf", "--", str(uid)],
+            cwd=f"/proc/self/fd/{parent}",
+            env={"PATH": _PATH},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_DISCARD_SECONDS,
+        )
+        try:
+            os.stat(str(uid), dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise OSError(f"{_HOMES / str(uid)} could not be removed")
+    finally:
+        os.close(parent)
 
 
 def _hand_over(stream: IO[bytes] | int, uid: int) -> None:

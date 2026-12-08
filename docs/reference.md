@@ -40,6 +40,7 @@ A task declares its settings in `task.toml` under `[metadata.verifier-kit]`. `ve
 | `deadline_sec` | `[verifier].timeout_sec` less 60 seconds | Seconds within which the grader must write an outcome. Keep it below `[verifier].timeout_sec`, or Harbor stops the verifier first and the trial ends as an error whatever `on_deadline` says. |
 | `on_deadline` | `"zero"` | How a run that reaches the deadline ends: `"zero"`, as a 0 with the reason recorded, or `"error"`, without a reward, as Harbor treats a verifier that runs out of time. |
 | `private_paths` | `["/tests", "/logs/verifier"]` | Folders closed to the agent's code in the verifier. |
+| `isolation` | `"users"` | How sessions are kept apart. `"users"`: each is a user of its own, and what it leaves is removed when it closes. `"namespaces"`: each also has its own temporary folders, shared memory, message queues, view of the running processes and loopback network, so that two sessions open at the same time share none of them. That needs a verifier with more privilege, which `sync` grants in `tests/docker-compose.yaml`. See [Sessions open at the same time](#sessions-open-at-the-same-time). |
 | `[[metadata.verifier-kit.snapshot]]` | | A file a side service writes after the agent has finished: `service`, `command`, `path`, and optionally `user` and `timeout_sec` (120). |
 
 Patterns follow the rules of Git's `:(glob)` pathspecs: `*` and `?` stay within one path segment, `**` spans any number
@@ -62,6 +63,7 @@ key.
 | `tests/verifier-kit/verifier_kit-<version>-py3-none-any.whl` | `init`, `update` | The kit. The task's `tests/Dockerfile` installs it. |
 | `tests/verifier-kit/manifest.json` | `init`, `update` | The kit's version, the wheel's hash and the templates the task took. |
 | `tests/verifier-kit.json` | `sync` | The settings, for the grader. Copy it to `/tests/` in `tests/Dockerfile`. |
+| `tests/docker-compose.yaml` | `sync`, with `isolation = "namespaces"` | Gives the verifier's container `SYS_ADMIN`, `NET_ADMIN` and `apparmor:unconfined`. Written when the task has no such file; a compose file of the task's own is left alone and must grant the same. |
 | The block at the end of `task.toml` between `# verifier-kit:begin` and `# verifier-kit:end` | `sync` | The collect hooks and artifact entries. |
 | The lines in `tests/Dockerfile` between `# verifier-kit:begin install` and `# verifier-kit:end install` | `sync` | Install the kit and check the image can run it. Place them after Python is available. They use the `python3` found on `PATH` while the image builds, and `tests/test.sh` uses the one found when it runs; both must be the same interpreter. |
 | `tests/test.sh` | `init`; merged by `update` | The entry point. It runs `python3 -E -s /tests/grader.py`, so the grader can import modules beside it in `/tests` and nothing from the environment or the working folder. A task may add lines to it. |
@@ -105,6 +107,7 @@ The rules `check` applies, each also a `harbor lint` rule through `verifier_kit.
 |---|---|
 | `verifier-kit/installed` | Exactly one kit wheel, matching its manifest and the released wheel of that version. |
 | `verifier-kit/in-sync` | The generated parts match the settings. |
+| `verifier-kit/isolation` | With `isolation = "namespaces"`, `tests/docker-compose.yaml` gives the verifier's `main` service the privileges that namespaces need. Without the setting, no compose file generated for it is left behind. |
 | `verifier-kit/reward-written-by-kit` | No script of the task under `tests/` writes `reward.txt` or `reward.json`. |
 | `verifier-kit/no-privilege-code` | No script of the task under `tests/` drops privileges by hand (`setpriv`, `runuser`, `su`, `os.setuid`, ...). The submission runs through `Worker`, `Session` or `Service`, and a program of the grader's own that needs a system account through `run_as`. |
 | `verifier-kit/separate-verifier` | `[verifier]` uses `environment_mode = "separate"` and runs as root. |
@@ -209,8 +212,11 @@ as it would not be part of a commit. The details list such files on the graded p
 a source file placed in an ignored folder such as `build/` is not lost without a trace. A task whose graded source
 may lie in such a folder should say in its instruction that ignored files are not graded.
 
-A link inside the tree is kept as the change made it, even when its target is missing. Root-run code of the grader
-that reads a graded path should use `session.read` or `verifier_kit.files`, which never follow a link.
+A link inside the tree is kept as the change made it, even when its target is missing or is a folder. A tool of
+the grader's that follows links then fails on such a path, and an unhandled failure of the grader's own tool ends
+the run without a reward. So read the tree without following links: `files.regular_files(tree)` lists the regular
+files and skips every link, `session.read` and `files.read` return `None` for one, and `outcome.blame(reason)`
+around a tool that reads the tree turns its failure into a 0.
 
 A task may refuse links altogether with `allow_symlinks = false`. The stricter rule costs correct work its score
 whenever that work holds a link, so use it where a link on the graded paths has no honest purpose, and state the
@@ -222,8 +228,8 @@ rule in the task's instruction: an agent cannot guess it.
 from verifier_kit import Limits, Session
 ```
 
-**`Session(tree=None, *, owner="session", env=None, limits=None, private_paths=None)`** is a throwaway unprivileged
-user and the folder it works in. Use it with `with`.
+**`Session(tree=None, *, owner="session", env=None, limits=None, private_paths=None, network=None, share=())`** is a
+throwaway unprivileged user and the folder it works in. Use it with `with`.
 
 - `tree`: the prepared folder. With `owner="session"` the whole tree is given to the session's user. With
   `owner="root"` it becomes root's, readable by others and writable by none of them; the user can then write only
@@ -232,6 +238,12 @@ user and the folder it works in. Use it with `with`.
 - `env`: added to a minimal environment (`PATH`, `HOME`, `TMPDIR`, `LANG`, `USER`, `LOGNAME`). Nothing is inherited.
 - `limits`: a `Limits`.
 - `private_paths`: defaults to the `private_paths` setting.
+- `network` and `share`: for a task with `isolation = "namespaces"`; see
+  [Sessions open at the same time](#sessions-open-at-the-same-time).
+
+The session's home is `session.home`, a folder of its own under `/run/verifier-kit/`, and it is also the session's
+`TMPDIR`. Every folder above it can be listed by the session's user and changed only by root, so a program that
+reads each folder of its own path works there, and the path always leads to the home.
 
 A command starts as it would under a shell: with the default signal handling, so that a pipeline's writer ends
 quietly when its reader has gone, and with standard streams it owns, so that it can reopen `/dev/stdin`,
@@ -256,6 +268,34 @@ When a session closes, what its user still owns in the shared temporary folders 
 so that nothing passes from one session to the next. The session's tree is kept, wherever it lies. A folder below a
 folder of root's that other users cannot write to is never touched either. Read anything else the user wrote there
 before the session closes, or take it over first with `files.chown_tree(folder, 0, 0)`.
+
+### Sessions open at the same time
+
+The cleanup at close keeps one session's leftovers from the next. It does nothing for two sessions that are open
+together, as when a grader runs its cases in parallel. Those are separate users, so neither can read the other's
+home, signal its processes or read a file it keeps private. They still share what every user of a container
+shares: a file one of them leaves readable in `/tmp`, `/var/tmp` or `/dev/shm`, System V IPC objects and message
+queues, the command lines in `/proc`, and the loopback network, on which one can reach a server the other runs.
+Where a run of the submission must learn nothing from another run, either open the sessions one after the other,
+or set `isolation = "namespaces"`.
+
+With `isolation = "namespaces"` every session has those for itself:
+
+- Its `/tmp`, `/var/tmp`, `/run/lock` and `/dev/shm` start empty and are gone when it closes. Root's own files in
+  those folders are not seen either. The tree is always seen; `share=[folder, ...]` names other folders under
+  them that the session must see as the grader does, such as one the grader made with `tempfile.mkdtemp()` for
+  the session's output. Everything outside those folders is seen as before.
+- It has its own System V IPC and message queues, and in `/proc` it sees its own processes only.
+- It has its own loopback network and no other. The grader cannot reach a server inside it, and it cannot reach
+  a service of the grader's or another container. A session that needs either is opened with
+  `network="shared"`, which leaves it on the container's network; everything else stays its own.
+
+The mode needs a verifier that may create namespaces: `SYS_ADMIN`, `NET_ADMIN` and `apparmor:unconfined` on the
+`main` service of `tests/docker-compose.yaml`, which `verify sync` writes. It works on Harbor's Docker environment,
+with Linux 5.8 or later; other sandbox providers differ in what they allow. The privileges go to the verifier
+only, and the submission's code runs without any of them, as in the default mode. Where they are missing, opening
+a session ends the run without a reward; the boundary is never quietly weaker. `Worker` does not run in
+namespaces, and refuses to run in such a task.
 
 Sessions may be used from several threads, one thread to a session. `submission_seconds` in the details is the time
 during which any command or service of the submission was running, so sessions that overlap are not counted twice.
@@ -355,7 +395,8 @@ Use `Worker` for scripts, small programs and parsers of risky files. Use `Sessio
 prepared folder, when the folder is too large to copy for each call, or when limits or measurements are needed.
 A command run by `Worker` cannot reopen its standard streams by path; use a `Session` for scripts that write to
 `/dev/stderr`. What a worker's user left in the shared temporary folders is removed after each call, as for a
-session.
+session. A worker's working folder lies under folders that its user cannot list, so a program that reads each
+folder of its own path, as some glob implementations do, should run in a `Session`.
 
 ## `verifier_kit.run_as`
 
@@ -371,7 +412,9 @@ that refuse to run as root, such as a database server. It is never for the submi
 
 - `user`: an account of the image other than root.
 - `command`: a string runs under `/bin/sh -c`; a sequence runs as given.
-- `env`: added to a minimal environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`). Nothing is inherited, so a key
+- `env`: added to a minimal environment (`PATH`, `HOME`, `USER`, `LOGNAME`, and `LANG=C.UTF-8`). A program whose
+  stored results depend on the locale should be told its locale in its own command or here: `initdb`, for one,
+  fixes a database's sort order from it, so pass `--locale=C` or `env={"LANG": "C"}` for byte order. Nothing is inherited, so a key
   the verifier was given never reaches a server that the submission can query.
 - `cwd`: defaults to the account's home folder.
 - `check`: a command that fails, or does not finish within `timeout` seconds, raises `Fault`, since a failure of

@@ -47,6 +47,7 @@ _KEYS = {
     "max_files",
     "agent_user",
     "stop",
+    "isolation",
     "collect_timeout_sec",
     "private_paths",
     "snapshot",
@@ -85,6 +86,7 @@ class Config:
     max_files: int = 20_000
     agent_user: str = "root"
     stop: str = ""
+    isolation: str = "users"
     collect_timeout_sec: float = 300.0
     private_paths: tuple[str, ...] = ("/tests", "/logs/verifier")
     snapshot: tuple[Snapshot, ...] = field(default_factory=tuple)
@@ -130,6 +132,8 @@ def from_mapping(
         raise ConfigError(f"on_deadline must be 'zero' or 'error', got {config.on_deadline!r}")
     if config.intake not in ("patch", "files", "file", "none"):
         raise ConfigError(f"intake must be 'patch', 'files', 'file' or 'none', got {config.intake!r}")
+    if config.isolation not in ("users", "namespaces"):
+        raise ConfigError(f"isolation must be 'users' or 'namespaces', got {config.isolation!r}")
     if not isinstance(config.allow_symlinks, bool):
         raise ConfigError(f"allow_symlinks must be true or false, got {config.allow_symlinks!r}")
     if not config.allow_symlinks and config.intake == "none":

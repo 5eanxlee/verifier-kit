@@ -19,6 +19,7 @@ from pathlib import Path
 from verifier_kit import leftovers, outcome
 from verifier_kit._vendor.rewardkit import sandbox
 from verifier_kit._vendor.rewardkit.sandbox import WorkerError, WorkerResult, WorkerSetupError
+from verifier_kit.errors import BoundaryError
 from verifier_kit.session import Limits, _check_boundary_once, _default_private, _launcher
 
 __all__ = ["Worker", "WorkerError", "WorkerResult", "WorkerSetupError"]
@@ -60,6 +61,12 @@ class Worker(sandbox.Worker):
         """
         if not isinstance(script, str) or not script.strip():
             raise ValueError("Provide a nonempty shell script")
+        from verifier_kit.session import _settings
+
+        if _settings().isolation == "namespaces":
+            raise BoundaryError(
+                'Worker does not run in namespaces; in a task with isolation = "namespaces" use a Session'
+            )
         _check_boundary_once()
         limited = shlex.join([*_launcher(self.limits, self.env), "/bin/sh", "-c", script])
         return super().run(f"exec {limited}", files=files, stdin=stdin, outputs=outputs, timeout_sec=timeout_sec)

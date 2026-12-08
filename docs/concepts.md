@@ -73,6 +73,15 @@ temporary folders (`/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue` and `/run/lock`
 outlive the processes that made them. When a session closes, whatever its user still owns there is removed, so that
 a mark left by one run of the submission cannot reach the next. The session's tree is the one thing kept.
 
+That holds for sessions that follow one another. Two sessions open at the same time are separate users and no
+more: a readable file in `/tmp`, an IPC object, a command line in `/proc` or a port on the loopback network of one
+can be reached by the other. A grader that runs cases in parallel for speed, and holds the expected results
+itself, loses nothing by that. Where one run must learn nothing from another, run them in turn, or set
+`isolation = "namespaces"`: each session then has its own temporary folders, IPC, view of the processes and
+loopback network, held in namespaces that a process of root's keeps for it. Namespaces need a verifier with more
+privilege than a container has by default, granted in `tests/docker-compose.yaml` to the verifier alone, so the
+mode is a task's choice and not the default: it works where the sandbox provider allows those privileges.
+
 If the boundary cannot be set up, verified or cleaned up, the run ends without a reward. It is never scored as a 0,
 because the failure says nothing about the agent's work.
 
@@ -216,6 +225,9 @@ handed on. It is for the grader's own, trusted programs only: the boundary above
 - **Files Git ignores.** A change is captured as Git sees it, so a new file under a pattern of the repository's
   `.gitignore` is left out and only listed. Build output stays out of the patch that way; a source file placed in an
   ignored folder stays out too.
+- **Sessions open together.** Without `isolation = "namespaces"`, sessions open at the same time share the
+  temporary folders, IPC, the process list and the loopback network. With it, a session opened with
+  `network="shared"` still shares the network.
 - **Shared folders.** A session's leftovers are removed from the shared temporary folders named above and from
   System V IPC. A place that an image opens to every user elsewhere is not known to the kit, and a file of root's
   that every user may write to keeps what a session wrote into it.

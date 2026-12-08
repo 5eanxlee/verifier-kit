@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -245,6 +246,36 @@ def test_no_time_left_before_a_command_is_the_deadline(tree, private, monkeypatc
     with Session(tree, private_paths=[private]) as run:
         with pytest.raises(DeadlineReached):
             run("true", timeout=5)
+
+
+def test_a_session_can_list_every_folder_above_its_home_and_change_none(tree, private):
+    """A program may read each folder of its own path, and the path to the home must always lead to the home."""
+    with Session(tree, private_paths=[private]) as run:
+        home = run.home
+        assert run(["ls", *map(str, home.parents)], timeout=10).ok
+        assert run(f"mv {home} {home}.moved || rmdir {home.parent} || touch {home.parent}/planted", timeout=10).failed
+        assert (
+            run("echo kept > ~/note && cat $TMPDIR/note && pwd", timeout=10, cwd=home).stdout
+            == f"kept\n{home}\n".encode()
+        )
+        assert os.stat(home).st_uid == run.uid and os.stat(home.parent).st_uid == 0
+    assert not home.parent.exists()
+
+
+def test_namespaces_without_the_privilege_are_a_fault_and_not_a_weaker_boundary(settings, private):
+    if os.environ.get("VERIFIER_KIT_TEST_NAMESPACES") == "1":
+        pytest.skip("this container has the privilege")
+    settings(isolation="namespaces")
+    homes = Path("/run/verifier-kit")
+    before = sorted(homes.iterdir()) if homes.exists() else []
+    with pytest.raises(BoundaryError, match="docker-compose.yaml"):
+        Session(private_paths=[private]).__enter__()
+    assert sorted(homes.iterdir()) == before
+    with pytest.raises(BoundaryError, match="use a Session"):
+        Worker(private_paths=(private,)).run("true")
+    settings()
+    with pytest.raises(BoundaryError, match="isolation"):
+        Session(private_paths=[private], network="private").__enter__()
 
 
 LEAVE = (
