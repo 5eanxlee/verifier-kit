@@ -149,7 +149,8 @@ def apply(*, tree: str | os.PathLike[str] | None = None) -> Path:
     tree. Files of the grader's copy that Git ignores, such as installed
     dependencies or a build folder, stay as they are. A change that does not
     apply, or that reaches such a file outside the graded paths, ends the run
-    as a 0.
+    as a 0. So does a change that adds or alters a link on the graded paths
+    when the task sets ``allow_symlinks = false``.
     """
     from verifier_kit.session import Session
 
@@ -205,8 +206,17 @@ def apply(*, tree: str | os.PathLike[str] | None = None) -> Path:
         )
     untracked = set(_listed(_git(target, "ls-files", "-z", "--others"))) - own.keys()
     changed = set(_listed(_git(target, "ls-files", "-z", "--modified", "--deleted")))
+    arrived = {path for path in untracked | changed | touched if is_graded(path)}
+    if not config.allow_symlinks:
+        refused = sorted(path for path in arrived if os.path.islink(target / path.rstrip("/")))
+        if refused:
+            raise Fail(
+                "the change puts symbolic links on the graded paths, which this task does not allow",
+                paths=refused[:_LISTED],
+                path_count=len(refused),
+            )
     # A link out of the tree would hand root's own reading of a graded path to a file of the grader's.
-    links = _links_out(target, {path for path in untracked | changed | touched if is_graded(path)})
+    links = _links_out(target, arrived)
     dropped = sorted(path for path in untracked | changed | links if path in links or not is_graded(path))
     for path in dropped:
         if path not in changed or path in links:
@@ -316,6 +326,13 @@ def plain(name):
         name = name[2:]
     return name.rstrip("/")
 
+def on_graded(name):
+    if spec["kind"] == "file":
+        return name == spec["base"]
+    if any(fnmatch.fnmatchcase(part, pattern) for part in name.split("/") for pattern in spec["exclude"]):
+        return False
+    return name not in reserved and any(p.fullmatch(name) for p in graded) and not any(p.fullmatch(name) for p in ignored)
+
 def wanted(name, member):
     if spec["kind"] == "file":
         return name == spec["base"] and member.isreg()
@@ -333,6 +350,9 @@ try:
             name = plain(member.name)
             if name in ("", "."):
                 continue
+            if member.issym() and not spec["allow_symlinks"] and on_graded(name):
+                print(json.dumps({"refused": "a symbolic link was delivered on the graded paths, which this task does not allow: %s" % name}))
+                sys.exit(3)
             if not wanted(name, member):
                 if not member.isdir():
                     skipped.append(name)
@@ -375,9 +395,10 @@ def files() -> Delivered:
     one delivered file, or absent. Whatever the verifier's image held at
     ``root`` is removed first, so only what the agent delivered is ever graded.
 
-    More files or bytes than the task allows end the run as a 0. Entries that
-    are not graded, and links or special files that could not be unpacked
-    safely, are left out and listed in the details.
+    More files or bytes than the task allows end the run as a 0, and so does
+    a link on the graded paths when the task sets ``allow_symlinks = false``.
+    Entries that are not graded, and links or special files that could not be
+    unpacked safely, are left out and listed in the details.
     """
     from verifier_kit.session import Session
 
@@ -415,6 +436,7 @@ def files() -> Delivered:
         "ignored": [safe._compile(pattern).pattern for pattern in config.ignored],
         "reserved": sorted(safe.reserved(tuple(config.ignored))),
         "exclude": list(config.exclude),
+        "allow_symlinks": config.allow_symlinks,
         "max_files": config.max_files,
         "max_bytes": config.max_bytes,
     }

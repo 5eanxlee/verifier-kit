@@ -15,6 +15,13 @@ tools/build.sh                   # dist/verifier_kit-<version>-py3-none-any.whl
 The boundary tests create users, kill processes by user and change file ownership, so they run only where
 `VERIFIER_KIT_TEST_CONTAINER=1` says the container may be used up. `tools/test.sh` sets that.
 
+## The documentation site
+
+The site is built from `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md` and `docs/` whenever `main` changes; nothing
+generated is committed. `python3 tools/site.py site` writes the same source locally. `mcp/server.py` is the
+documentation's MCP server, published with the site. It uses the standard library only, so that it runs from its
+address without an install, and its tests are in `tests/unit/test_docs.py`.
+
 ## What belongs in the kit
 
 A feature belongs here when tasks about different programs, in different languages, would use it unchanged, and when

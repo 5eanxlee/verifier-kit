@@ -97,8 +97,8 @@ offline.
 
 ```bash
 tools/build.sh                                               # writes dist/verifier_kit-<version>-py3-none-any.whl
-uv tool install dist/verifier_kit-2.0.0-py3-none-any.whl     # provides the verify command
-verify init path/to/task --wheel dist/verifier_kit-2.0.0-py3-none-any.whl
+uv tool install dist/verifier_kit-2.1.0-py3-none-any.whl     # provides the verify command
+verify init path/to/task --wheel dist/verifier_kit-2.1.0-py3-none-any.whl
 verify check path/to/task
 ```
 
@@ -107,6 +107,35 @@ none, adds the install lines to `tests/Dockerfile` and generates the collect ste
 changing `[metadata.verifier-kit]`, run `verify sync`. To move a task to a newer kit, run `verify update`; it also
 moves a task from the kit's earlier name, Vision. `install.sh` puts the wheel and the same command into a dataset
 repository, as `internal/verifier-kit/verify`.
+
+## Documentation
+
+The documents are in [`docs/`](docs) and published at <https://5eanxlee.github.io/verifier-kit/>: a
+[quick start](docs/quickstart.md), the [concepts](docs/concepts.md) and the [reference](docs/reference.md).
+
+For coding assistants the site also serves [`llms.txt`](https://5eanxlee.github.io/verifier-kit/llms.txt) and an MCP
+server with two tools: one searches the documentation, the other reads a page or a section of it. The server is a
+single Python file without dependencies, and it reads the published pages, so its answers follow the documentation.
+With [uv](https://docs.astral.sh/uv/) installed, add it to Claude Code with:
+
+```bash
+claude mcp add verifier-kit-docs -- uv run https://5eanxlee.github.io/verifier-kit/mcp.py
+```
+
+A client that is set up through a JSON file, such as Claude Desktop or Antigravity (`mcp_config.json`), takes:
+
+```json
+{
+  "mcpServers": {
+    "verifier-kit-docs": {
+      "command": "uv",
+      "args": ["run", "https://5eanxlee.github.io/verifier-kit/mcp.py"]
+    }
+  }
+}
+```
+
+If the client cannot find `uv`, give its full path. From a checkout, `python3 mcp/server.py` runs the same server.
 
 ## Development
 

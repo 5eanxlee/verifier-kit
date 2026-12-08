@@ -14,6 +14,8 @@ def graded(tmp_path, monkeypatch):
         options.setdefault("scale", "binary")
         code = outcome._grade(main, deadline=options.pop("deadline", None), selfcheck=False, **options)
         files = {path.name: path.read_text() for path in tmp_path.iterdir()}
+        for path in tmp_path.iterdir():
+            path.unlink()
         return code, files
 
     return run
@@ -156,9 +158,27 @@ def test_metrics_must_be_finite_numbers_and_not_the_reward():
             outcome.metric(name, value)
 
 
-def test_a_deadline_in_the_graders_own_code_is_a_fault(graded):
+def test_a_run_that_reaches_the_deadline_scores_zero_unless_the_task_asks_for_an_error(graded):
     code, files = graded(lambda: time.sleep(5), deadline=0.3)
-    assert code == 2 and "deadline" in json.loads(files["reward-details.json"])["reason"]
+    assert code == 1 and files["reward.txt"] == "0\n"
+    assert "deadline" in json.loads(files["reward-details.json"])["reason"]
+    code, files = graded(lambda: time.sleep(5), deadline=0.3, on_deadline="error")
+    assert code == 2 and "reward.txt" not in files
+    assert "deadline" in json.loads(files["reward-details.json"])["reason"]
+
+
+def test_a_wait_cut_by_the_deadline_follows_the_same_setting(graded):
+    from verifier_kit import DeadlineReached
+
+    def main():
+        raise DeadlineReached("the grading deadline was reached while the submission was running")
+
+    assert graded(main)[0] == 1
+    code, files = graded(main, on_deadline="error")
+    assert code == 2 and "reward.txt" not in files
+    # Any other failure of the submission stays a 0.
+    assert graded(lambda: outcome.fail("the build failed"), on_deadline="error")[0] == 1
+    assert graded(lambda: None, on_deadline="sometimes")[0] == 2
 
 
 def test_remaining_counts_down_to_the_margin(monkeypatch):

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from verifier_kit._version import __version__
-from verifier_kit.errors import Fail, Fault
+from verifier_kit.errors import DeadlineReached, Fail, Fault
 
 __all__ = [
     "blame",
@@ -72,6 +72,7 @@ class _Run:
     details: dict[str, Any] = field(default_factory=dict)
     started: float = field(default_factory=time.time)
     deadline_at: float | None = None
+    on_deadline: str = "zero"
     submission_seconds: float = 0.0
     running: int = 0
     running_since: float = 0.0
@@ -249,6 +250,7 @@ def grade(
     main: Callable[[], Any],
     *,
     deadline: float | None = None,
+    on_deadline: str | None = None,
     scale: str | None = None,
     selfcheck: bool = True,
 ) -> NoReturn:
@@ -256,30 +258,37 @@ def grade(
 
     ``deadline`` is the number of seconds within which an outcome must be
     written; set it below the verifier's own timeout. It defaults to the task's
-    ``deadline_sec`` setting. A submission still running when it is reached,
-    a service included, scores 0, and a deadline reached in the grader's own
-    code while nothing of the submission runs is a fault. ``scale`` is ``"binary"`` or ``"continuous"`` and defaults to the
-    task's configuration. ``selfcheck`` verifies the boundary when the first
+    ``deadline_sec`` setting. ``on_deadline`` says how a run that reaches it
+    ends: ``"zero"``, as a 0, or ``"error"``, without a reward. It defaults to
+    the task's ``on_deadline`` setting, which is ``"zero"``. ``scale`` is
+    ``"binary"`` or ``"continuous"`` and defaults to the task's configuration. ``selfcheck`` verifies the boundary when the first
     session opens, before any of the submission's code runs.
 
     The exit status is 0 for a reward of 1, 1 for a lower reward and 2 for a
     fault, and is also written to ``test-exit-code.txt``.
     """
     sys.stdout.flush()
-    code = _grade(main, deadline=deadline, scale=scale, selfcheck=selfcheck)
+    code = _grade(main, deadline=deadline, on_deadline=on_deadline, scale=scale, selfcheck=selfcheck)
     sys.stdout.flush()
     sys.stderr.flush()
     sys.exit(code)
 
 
-def _grade(main: Callable[[], Any], *, deadline: float | None, scale: str | None, selfcheck: bool) -> int:
+def _grade(
+    main: Callable[[], Any],
+    *,
+    deadline: float | None,
+    scale: str | None,
+    selfcheck: bool,
+    on_deadline: str | None = None,
+) -> int:
     reward: float | None = None
     reason = ""
     problem: str | None = None
     trace = ""
     try:
         try:
-            _begin(deadline, scale, selfcheck)
+            _begin(deadline, scale, selfcheck, on_deadline)
             main()
             if not _run.checks:
                 raise Fault("the grader returned without deciding")
@@ -290,14 +299,18 @@ def _grade(main: Callable[[], Any], *, deadline: float | None, scale: str | None
     except _Decision as decision:
         reward, reason = decision.score, decision.reason
     except Fail as failure:
-        reward, reason = 0.0, failure.reason
+        if isinstance(failure, DeadlineReached) and _run.on_deadline == "error":
+            problem = failure.reason
+        else:
+            reward, reason = 0.0, failure.reason
         if failure.details:
             note(failure=failure.details)
     except _Deadline as late:
-        if late.running:
-            reward, reason = 0.0, "the grading deadline was reached while the submission was running"
+        where = "while the submission was running" if late.running else "in the grader's own code"
+        if _run.on_deadline == "error":
+            problem = f"the grading deadline was reached {where}"
         else:
-            problem = "the deadline was reached in the grader's own code"
+            reward, reason = 0.0, f"the grading deadline was reached {where}"
     except Fault as error:
         problem = str(error) or type(error).__name__
         trace = traceback.format_exc()
@@ -327,18 +340,22 @@ def _worker_errors() -> tuple[tuple[type, ...], tuple[type, ...]]:
     return (WorkerError,), (WorkerSetupError,)
 
 
-def _begin(deadline: float | None, scale: str | None, selfcheck: bool) -> None:
+def _begin(deadline: float | None, scale: str | None, selfcheck: bool, on_deadline: str | None = None) -> None:
     global _run
     _run = _Run(directory=_default_directory())
-    if scale is None or deadline is None:
+    if scale is None or deadline is None or on_deadline is None:
         from verifier_kit import config
 
         settings = config.load(required=False)
         scale = scale or settings.scale
         deadline = deadline if deadline is not None else settings.deadline_sec
+        on_deadline = on_deadline or settings.on_deadline
     if scale not in ("binary", "continuous"):
         raise Fault(f"the scale must be 'binary' or 'continuous', got {scale!r}")
+    if on_deadline not in ("zero", "error"):
+        raise Fault(f"on_deadline must be 'zero' or 'error', got {on_deadline!r}")
     _run.scale = scale
+    _run.on_deadline = on_deadline
     try:
         _run.directory.mkdir(parents=True, exist_ok=True)
     except OSError as exc:

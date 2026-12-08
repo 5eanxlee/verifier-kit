@@ -29,6 +29,8 @@ def test_defaults_follow_the_agents_user():
         {"graded": ["../x"]},
         {"graded": ["/abs"]},
         {"scale": "likert"},
+        {"on_deadline": "fault"},
+        {"allow_symlinks": "no"},
         {"stop": "user"},
         {"colour": "blue"},
         {"private_paths": ["/"]},
@@ -37,6 +39,26 @@ def test_defaults_follow_the_agents_user():
 def test_invalid_settings_are_refused(change):
     with pytest.raises(config.ConfigError):
         config.from_mapping({**PATCH, **change})
+
+
+def test_a_run_that_reaches_the_deadline_scores_zero_by_default():
+    assert config.from_mapping(PATCH).on_deadline == "zero"
+    assert config.from_mapping({**PATCH, "on_deadline": "error"}).on_deadline == "error"
+
+
+def test_links_are_allowed_unless_the_task_refuses_them():
+    assert config.from_mapping(PATCH).allow_symlinks is True
+    assert config.from_mapping({**PATCH, "allow_symlinks": False}).allow_symlinks is False
+    with pytest.raises(config.ConfigError):
+        config.from_mapping({"allow_symlinks": False})
+
+
+def test_the_deadline_defaults_to_a_little_below_the_verifiers_time_limit():
+    """Without one, Harbor would stop a slow verifier before the grader could write any outcome."""
+    assert config.from_mapping(PATCH).deadline_sec is None
+    assert config.from_mapping(PATCH, verifier_timeout=3600).deadline_sec == 3540
+    assert config.from_mapping(PATCH, verifier_timeout=60).deadline_sec == 30
+    assert config.from_mapping({**PATCH, "deadline_sec": 100}, verifier_timeout=3600).deadline_sec == 100
 
 
 def test_settings_round_trip_through_json(tmp_path):

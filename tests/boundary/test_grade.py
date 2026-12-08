@@ -7,13 +7,13 @@ import sys
 import textwrap
 
 
-def run_grader(tmp_path, private, body, *, deadline=None):
+def run_grader(tmp_path, private, body, *, deadline=None, on_deadline=None):
     verifier = tmp_path / "verifier"
     script = tmp_path / "grader.py"
     script.write_text(
         "from verifier_kit import Session, grade, outcome\n\n\ndef main():\n"
         + textwrap.indent(textwrap.dedent(body), "    ")
-        + f"\n\ngrade(main, deadline={deadline!r}, scale='binary')\n"
+        + f"\n\ngrade(main, deadline={deadline!r}, on_deadline={on_deadline!r}, scale='binary')\n"
     )
     settings = tmp_path / "verifier-kit.json"
     settings.write_text(json.dumps({"private_paths": [str(private), str(verifier)]}))
@@ -21,6 +21,8 @@ def run_grader(tmp_path, private, body, *, deadline=None):
     env = {**os.environ, "VERIFIER_KIT_REWARD_DIR": str(verifier), "VERIFIER_KIT_CONFIG": str(settings)}
     done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120)
     files = {path.name: path.read_text() for path in verifier.iterdir()} if verifier.exists() else {}
+    for path in verifier.iterdir() if verifier.exists() else ():
+        path.unlink()
     return done, files
 
 
@@ -104,8 +106,8 @@ def test_a_service_still_running_at_the_deadline_scores_zero(tmp_path, private):
     assert details["submission_seconds"] > 15
 
 
-def test_time_a_running_service_took_counts_as_the_submissions(tmp_path, private):
-    """With no time left for the next request, a run whose service ran all along ends as a 0, not as a fault."""
+def test_no_time_left_for_the_next_request_is_the_deadline_too(tmp_path, private):
+    """The grader's own code used the time up here; the run still ends as the deadline setting says, by default a 0."""
     done, files = run_grader(
         tmp_path,
         private,
@@ -123,10 +125,29 @@ def test_time_a_running_service_took_counts_as_the_submissions(tmp_path, private
     assert files["reward.txt"] == "0\n" and "deadline" in json.loads(files["reward-details.json"])["reason"]
 
 
-def test_a_deadline_reached_in_the_graders_own_code_is_a_fault(tmp_path, private):
+def test_a_deadline_reached_in_the_graders_own_code_scores_zero_by_default(tmp_path, private):
     done, files = run_grader(tmp_path, private, "import time\ntime.sleep(30)\n", deadline=1)
-    assert done.returncode == 2 and "reward.txt" not in files
+    assert done.returncode == 1 and files["reward.txt"] == "0\n"
     assert "grader's own code" in json.loads(files["reward-details.json"])["reason"]
+
+
+def test_a_task_can_have_the_deadline_end_a_run_without_a_reward(tmp_path, private):
+    """With on_deadline = "error", as Harbor treats a verifier that runs out of time, whoever was running."""
+    done, files = run_grader(tmp_path, private, "import time\ntime.sleep(30)\n", deadline=1, on_deadline="error")
+    assert done.returncode == 2 and "reward.txt" not in files
+    done, files = run_grader(
+        tmp_path,
+        private,
+        """
+        with Session() as run:
+            run("sleep 120", timeout=100)
+        outcome.decide(passed=True)
+        """,
+        deadline=17,
+        on_deadline="error",
+    )
+    assert done.returncode == 2 and "reward.txt" not in files, done.stdout + done.stderr
+    assert "deadline" in json.loads(files["reward-details.json"])["reason"]
 
 
 def test_a_broken_boundary_is_a_fault_when_a_session_opens(tmp_path, private):

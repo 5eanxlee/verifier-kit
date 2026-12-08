@@ -49,7 +49,9 @@ def run_as(
     account's home. Its output goes to files, so a server it leaves running
     cannot hold the grader. With ``check``, a command that fails or does not
     finish within ``timeout`` seconds raises :class:`verifier_kit.Fault`, since the
-    grader's own program failing says nothing about the submission.
+    grader's own program failing says nothing about the submission. Pass
+    ``check=False`` when the command's result depends on what the submission
+    did, such as a query over data it wrote, and judge the ``Result`` yourself.
     """
     if sys.platform != "linux" or os.geteuid() != 0:
         raise BoundaryError("run_as needs root in a Linux verifier container")

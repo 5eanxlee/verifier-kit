@@ -240,16 +240,9 @@ def test_a_limit_above_the_containers_own_is_the_graders_mistake(tree, private):
         Session(tree, private_paths=[private], limits=Limits(open_files=ceiling + 1)).__enter__()
 
 
-def test_time_the_grader_used_up_is_not_the_submissions_failure(tree, private, monkeypatch):
-    from verifier_kit import Fault
-
+def test_no_time_left_before_a_command_is_the_deadline(tree, private, monkeypatch):
     monkeypatch.setattr(outcome, "remaining", lambda: 0.0)
     with Session(tree, private_paths=[private]) as run:
-        monkeypatch.setattr(outcome._run, "started", time.time() - 100)
-        monkeypatch.setattr(outcome._run, "submission_seconds", 5.0)
-        with pytest.raises(Fault, match="grader's own work"):
-            run("true", timeout=5)
-        monkeypatch.setattr(outcome._run, "submission_seconds", 80.0)
         with pytest.raises(DeadlineReached):
             run("true", timeout=5)
 
@@ -307,6 +300,30 @@ def test_without_the_cleanup_those_marks_reach_the_next_session(shared, private,
     monkeypatch.setattr(leftovers, "remove", removed)
     removed(uid)
     assert leftovers._objects(uid) == [] and [path for path in MARKS if os.path.lexists(path)] == []
+
+
+def test_a_segment_another_process_still_holds_does_not_stop_the_close(shared, private):
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    libc.shmat.restype = ctypes.c_void_p
+    libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    libc.shmdt.argtypes = [ctypes.c_void_p]
+
+    def listed(segment):
+        rows = open("/proc/sysvipc/shm").read().splitlines()[1:]
+        return any(row.split()[1] == str(segment) for row in rows)
+
+    with Session(shared, private_paths=[private]) as run:
+        uid, segment = run.uid, int(run(LEAVE, timeout=60).stdout)
+        address = libc.shmat(segment, None, 0)
+        assert address not in (None, ctypes.c_void_p(-1).value)
+    try:
+        # The kernel lists a removed segment until the last process attached to it lets go.
+        assert listed(segment) and leftovers._objects(uid) == []
+    finally:
+        libc.shmdt(address)
+    assert not listed(segment)
 
 
 def test_a_worker_leaves_nothing_in_shared_folders_either(private):

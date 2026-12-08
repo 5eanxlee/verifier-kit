@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["BoundaryError", "Fail", "Fault"]
+__all__ = ["BoundaryError", "DeadlineReached", "Fail", "Fault"]
 
 
 class Fail(Exception):
@@ -18,6 +18,14 @@ class Fail(Exception):
         super().__init__(reason)
         self.reason = reason
         self.details = details
+
+
+class DeadlineReached(Fail):
+    """The grading deadline arrived before the run could finish.
+
+    How the run then ends is the task's ``on_deadline`` setting: as a 0, which
+    is the default, or without a reward.
+    """
 
 
 class Fault(Exception):

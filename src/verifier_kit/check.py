@@ -38,7 +38,8 @@ _REWARD = re.compile(r"reward\.(?:txt|json)")
 _WRITES = re.compile(r">\s*\S*reward\.|write_text|write_bytes|\.write\(|dump\(|\btee\b|open\([^)]*[\"'][wax]")
 _PRIVILEGE = re.compile(
     r"\b(?:setpriv|runuser|gosu|su-exec|sudo)\b|\bos\.set(?:res|re|e)?[ug]id\b|chroot\s+--userspec"
-    r"|\bsu\s+(?:-|[\w.-]+\s+-c\b)|[\"']/(?:[\w.-]+/)+su[\"']"
+    r"|\bsu\s+(?:-|[\w.-]+\s+(?:-[\w-]+(?:\s+[^-\s]\S*)?\s+)*-c\b)|[\"']/(?:[\w.-]+/)+su[\"']"
+    r"|[\"']su[\"']\s*,\s*(?:[\"'][^\"']*[\"']\s*,\s*){0,3}[\"']-"
     r"|\b(?:Popen|subprocess\.\w+)\(.*\b(?:user|group)\s*=|\bextra_groups\s*="
 )
 _COMMENT = re.compile(r"^\s*(?:#|//|--|\*|/\*)")

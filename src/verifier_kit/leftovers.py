@@ -26,6 +26,8 @@ _PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # How far below a shared folder to follow folders that every user may write to.
 _DEPTH = 4
 _REMOVE_SECONDS = 60
+# SHM_DEST: set in a segment's mode once it has been removed.
+_REMOVED = 0o1000
 
 # Runs as the user: only an object's owner, or a process with more rights than root has in a container, may remove it.
 _RELEASE = """\
@@ -119,7 +121,10 @@ def _delete(parent: int, name: str, is_folder: bool) -> None:
 
 
 def _objects(uid: int) -> list[tuple[str, int]]:
-    """The System V shared memory segments, semaphore sets and message queues the user owns or created."""
+    """The System V shared memory segments, semaphore sets and message queues the user owns or created.
+
+    A segment already removed, which the kernel lists until the last process attached to it lets go, is left out.
+    """
     found = []
     for kind in ("shm", "sem", "msg"):
         try:
@@ -129,8 +134,11 @@ def _objects(uid: int) -> list[tuple[str, int]]:
         names = header.split()
         for row in rows:
             fields = dict(zip(names, row.split(), strict=False))
-            if str(uid) in (fields.get("uid"), fields.get("cuid")):
-                found.append((kind, int(fields[names[1]])))
+            if str(uid) not in (fields.get("uid"), fields.get("cuid")):
+                continue
+            if kind == "shm" and int(fields.get("perms", "0"), 8) & _REMOVED:
+                continue
+            found.append((kind, int(fields[names[1]])))
     return found
 
 

@@ -91,7 +91,7 @@ A grading run ends in exactly one of three ways.
 | Outcome | When | What is written |
 |---|---|---|
 | A score | The grader finished and decided | `reward.txt` and `reward.json`: 0 or 1, or a number between for a continuous task |
-| A 0 with its reason | The agent caused the run to end early: its change does not apply, its build fails, its program hangs or is still running at the deadline, its capture was refused | The same files with 0, and the reason in `reward-details.json` |
+| A 0 with its reason | The agent caused the run to end early: its change does not apply, its build fails, its program hangs, its capture was refused; or the run reached its deadline, unless the task asks for an error then | The same files with 0, and the reason in `reward-details.json` |
 | No reward | The grader could not finish: the boundary failed, the capture never arrived, the grader's own code raised | No reward file. Harbor records the trial as an error |
 
 The difference between the second and third rows matters for training: an agent's failure is a signal, a grader's
@@ -103,10 +103,11 @@ A grader's own code can blur the line in one place: when it parses what the subm
 is the submission's doing, but a `json.loads` that raises looks like a grader bug. Wrap such code in
 `outcome.blame("the report is not valid JSON")`.
 
-The deadline follows the same line. While a command or a service of the submission is running, a deadline that
-arrives ends the run as a 0, even when the grader's own code is what is waiting, for example on a reply from the
-submission's server through a client of its own. A deadline that arrives with nothing of the submission running is
-the grader's, and a fault.
+The time limit is the one place where the cause cannot always be told. A run that reaches its deadline was held up
+by the submission in nearly every case, since the task's own reference solution finishes in time; now and then it
+was the machine. So the task chooses: by default such a run scores 0, with the reason saying what was running, and
+with `on_deadline = "error"` it ends without a reward, as Harbor ends a verifier that runs out of time. The kit's
+deadline lies a little below Harbor's own time limit so that the choice is the task's and not Harbor's.
 
 `outcome` is the only code that writes the reward, and it writes nothing until the grader function has returned and
 every session is closed and confirmed empty. A decision made while a session is still open therefore cannot be
@@ -131,6 +132,11 @@ under `root` into one archive and refuses a delivery over the task's size limit.
 such as scratch files or installed dependencies, are not packed and do not count. In the verifier, `intake.files()`
 removes whatever the image held at `root`, unpacks the archive there as a throwaway user and keeps exactly the entries
 on the graded paths. Links that point outside and special files are left out, never followed.
+
+**Links.** By default a link that stays inside the tree is kept and a link that leaves it is dropped, for a change
+and for delivered files alike. A task that sets `allow_symlinks = false` takes the stricter rule: any link the
+agent's work puts on the graded paths ends the run as a 0. That closes the question of what a link leads to, at the
+price of scoring correct work 0 when it holds one, so such a task says so in its instruction.
 
 **A snapshot from a side service.** A `[[metadata.verifier-kit.snapshot]]` entry names a command for Harbor to run in the
 side service's own container after the agent's container has stopped, and the file it writes. The agent cannot reach

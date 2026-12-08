@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.0 (2026-12-08)
+
+- A run that reaches its deadline scores 0, whichever code was running, and the reason says which. The new setting
+  `on_deadline = "error"` ends such a run without a reward instead. In 2.0.0 a deadline scored 0 only while the
+  submission was running and was a fault otherwise.
+- `deadline_sec` defaults to the task's `[verifier].timeout_sec` less 60 seconds, so that the grader writes an
+  outcome before Harbor stops the verifier. It had no default.
+- The new setting `allow_symlinks = false` refuses symbolic links: a change or a delivery that puts one on the graded
+  paths scores 0. The default keeps links that stay inside the tree and drops those that leave it, as before.
+- `DeadlineReached` is importable from `verifier_kit` without loading the session module.
+- The documentation is published at <https://5eanxlee.github.io/verifier-kit/>, with `llms.txt` and an MCP server
+  that searches and reads it. Neither is part of the wheel.
+- A shared memory segment that another process still holds when a session closes no longer ends the run without
+  a reward. It is removed, and the kernel lists it only until that process lets go.
+- `verifier-kit/no-privilege-code` also finds `su <account> <options> -c` and `su` given as a list of arguments.
+
 ## 2.0.0 (2026-12-08)
 
 The kit is renamed from Vision to verifier-kit, and seven faults of 1.1.0 are fixed.

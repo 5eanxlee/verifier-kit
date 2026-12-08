@@ -34,7 +34,7 @@ from typing import IO, Any
 
 from verifier_kit import files, leftovers, outcome
 from verifier_kit._vendor.rewardkit import sandbox
-from verifier_kit.errors import BoundaryError, Fail, Fault
+from verifier_kit.errors import BoundaryError, DeadlineReached, Fault
 
 __all__ = ["DeadlineReached", "Limits", "Result", "Session"]
 
@@ -76,10 +76,6 @@ def _launcher(limits: Limits, env: Mapping[str, str]) -> list[str]:
 
 _open: set[Session] = set()
 _checked = False
-
-
-class DeadlineReached(Fail):
-    """The grading deadline arrived while the submission was still running."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -263,7 +259,8 @@ class Session:
         file of the grader's to receive standard output instead of memory.
 
         A command cut short by the grading deadline raises
-        :class:`DeadlineReached`, which ends the run as a 0.
+        :class:`DeadlineReached`, which ends the run as the task's
+        ``on_deadline`` setting says.
         """
         if self._stack is None:
             raise RuntimeError("the session is not open")
@@ -401,16 +398,8 @@ class Session:
 
 
 def _out_of_time() -> Exception:
-    """What ends a run whose deadline has no time left for the submission's next step.
-
-    The deadline covers the whole run. When the submission's own commands and
-    services ran for most of the time that has passed, the run ends as its
-    failure; when the grader's work used it, it is a fault.
-    """
-    elapsed = max(0.0, time.time() - outcome._run.started)
-    if outcome._submission_seconds() * 2 >= elapsed:
-        return DeadlineReached("the grading deadline was reached before the submission finished")
-    return Fault("the grading deadline was used up by the grader's own work before the submission could run")
+    """What ends a run whose deadline leaves no time for the submission's next step."""
+    return DeadlineReached("the grading deadline was reached before the submission could finish")
 
 
 def _default_private() -> tuple[str, ...]:

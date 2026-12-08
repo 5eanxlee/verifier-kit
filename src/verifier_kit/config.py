@@ -35,12 +35,14 @@ _KEYS = {
     "version",
     "scale",
     "deadline_sec",
+    "on_deadline",
     "intake",
     "root",
     "baseline",
     "graded",
     "ignored",
     "exclude",
+    "allow_symlinks",
     "max_bytes",
     "max_files",
     "agent_user",
@@ -71,12 +73,14 @@ class Config:
     version: str = __version__
     scale: str = "binary"
     deadline_sec: float | None = None
+    on_deadline: str = "zero"
     intake: str = "none"
     root: str = ""
     baseline: str = ""
     graded: tuple[str, ...] = ()
     ignored: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
+    allow_symlinks: bool = True
     max_bytes: int = 0
     max_files: int = 20_000
     agent_user: str = "root"
@@ -89,8 +93,21 @@ class Config:
         return json.dumps(asdict(self), indent=2) + "\n"
 
 
-def from_mapping(table: Mapping[str, Any], *, agent_user: str | None = None) -> Config:
-    """Validate a ``[metadata.verifier-kit]`` table and fill in its defaults."""
+# Seconds of the verifier's own time limit kept back for closing the sessions and writing the outcome.
+_DEADLINE_RESERVE = 60.0
+# Harbor's time limit for a verifier that sets none.
+_VERIFIER_TIMEOUT = 600.0
+
+
+def from_mapping(
+    table: Mapping[str, Any], *, agent_user: str | None = None, verifier_timeout: float | None = None
+) -> Config:
+    """Validate a ``[metadata.verifier-kit]`` table and fill in its defaults.
+
+    ``verifier_timeout`` is the task's ``[verifier].timeout_sec``. A task that
+    sets no ``deadline_sec`` gets one a little below it, so that the grader
+    writes an outcome before Harbor stops the verifier.
+    """
     unknown = sorted(set(table) - _KEYS)
     if unknown:
         raise ConfigError(f"unknown [metadata.verifier-kit] keys: {', '.join(unknown)}")
@@ -103,12 +120,20 @@ def from_mapping(table: Mapping[str, Any], *, agent_user: str | None = None) -> 
         item if isinstance(item, Snapshot) else Snapshot(**item) for item in values.get("snapshot", ())
     )
     values.setdefault("agent_user", agent_user or "root")
+    if values.get("deadline_sec") is None and verifier_timeout is not None:
+        values["deadline_sec"] = max(verifier_timeout - _DEADLINE_RESERVE, verifier_timeout / 2)
     config = Config(**values)
 
     if config.scale not in ("binary", "continuous"):
         raise ConfigError(f"scale must be 'binary' or 'continuous', got {config.scale!r}")
+    if config.on_deadline not in ("zero", "error"):
+        raise ConfigError(f"on_deadline must be 'zero' or 'error', got {config.on_deadline!r}")
     if config.intake not in ("patch", "files", "file", "none"):
         raise ConfigError(f"intake must be 'patch', 'files', 'file' or 'none', got {config.intake!r}")
+    if not isinstance(config.allow_symlinks, bool):
+        raise ConfigError(f"allow_symlinks must be true or false, got {config.allow_symlinks!r}")
+    if not config.allow_symlinks and config.intake == "none":
+        raise ConfigError("allow_symlinks = false applies to a task with an intake")
     if not _USER.fullmatch(str(config.agent_user)):
         raise ConfigError(f"agent_user is not a plain user name: {config.agent_user!r}")
     stop = config.stop or ("none" if config.agent_user in ("root", "0") else "user")
@@ -173,7 +198,12 @@ def from_task(task: Path) -> Config:
             )
         raise ConfigError(f"{Path(task) / 'task.toml'} has no [metadata.verifier-kit] table")
     agent_user = document.get("agent", {}).get("user")
-    return from_mapping(table, agent_user=str(agent_user) if agent_user is not None else None)
+    timeout = document.get("verifier", {}).get("timeout_sec", _VERIFIER_TIMEOUT)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ConfigError(f"[verifier].timeout_sec must be a positive number, got {timeout!r}")
+    return from_mapping(
+        table, agent_user=str(agent_user) if agent_user is not None else None, verifier_timeout=float(timeout)
+    )
 
 
 def load(path: str | Path | None = None, *, required: bool = True) -> Config:

@@ -30,13 +30,15 @@ A task declares its settings in `task.toml` under `[metadata.verifier-kit]`. `ve
 | `graded` | | Path patterns, relative to `root`, that are graded. For `patch`, everything else the agent changed is put back; for `files`, everything else is left behind. Not used for `file`. |
 | `ignored` | `[]` | Path patterns inside `graded` that are not graded, such as the paths of the grader's own hidden files. |
 | `exclude` | `[]` | For `files`: names of files or folders, at any depth, that are never collected, such as `node_modules` or `.venv`. Shell wildcards are allowed; slashes are not. |
+| `allow_symlinks` | `true` | Whether the agent's work may hold symbolic links on the graded paths. With `true`, a link that stays inside the tree is kept, and one that leaves it is left out and listed. With `false`, any link the work adds or changes on the graded paths ends the run as a 0. A link the repository already held is not the agent's and never counts. |
 | `max_bytes` | 64 MiB for `patch`, 1 GiB for `files` and `file` | The largest capture accepted: the patch, or the archive of the delivered files. A larger one scores 0. |
 | `max_files` | `20000` | For `files`: the most graded files accepted. |
 | `stop` | `"user"`, or `"none"` when the agent is root | Which processes the collect step freezes before capturing: `"user"` freezes every process of the agent's user and confirms it; `"all"` freezes every process in the container but the first; `"none"` freezes nothing. |
 | `agent_user` | `[agent].user` in `task.toml`, else `root` | The user the agent runs as. |
 | `collect_timeout_sec` | `300` | The time limit of the collect step. |
 | `scale` | `"binary"` | `"binary"` for a reward of 0 or 1; `"continuous"` for any number from 0 to 1. |
-| `deadline_sec` | none | Seconds within which the grader must write an outcome. Set it below `[verifier].timeout_sec`. |
+| `deadline_sec` | `[verifier].timeout_sec` less 60 seconds | Seconds within which the grader must write an outcome. Keep it below `[verifier].timeout_sec`, or Harbor stops the verifier first and the trial ends as an error whatever `on_deadline` says. |
+| `on_deadline` | `"zero"` | How a run that reaches the deadline ends: `"zero"`, as a 0 with the reason recorded, or `"error"`, without a reward, as Harbor treats a verifier that runs out of time. |
 | `private_paths` | `["/tests", "/logs/verifier"]` | Folders closed to the agent's code in the verifier. |
 | `[[metadata.verifier-kit.snapshot]]` | | A file a side service writes after the agent has finished: `service`, `command`, `path`, and optionally `user` and `timeout_sec` (120). |
 
@@ -118,15 +120,15 @@ the task is graded.
 from verifier_kit import grade, outcome
 ```
 
-**`grade(main, *, deadline=None, scale=None, selfcheck=True)`** runs the grader function `main`, writes the outcome
+**`grade(main, *, deadline=None, on_deadline=None, scale=None, selfcheck=True)`** runs the grader function `main`, writes the outcome
 and exits. Call it once, at the end of `tests/grader.py`. Nothing is written until `main` has returned and every
 session it opened is closed and confirmed empty.
 
-- `deadline`: seconds within which an outcome must be written; defaults to the `deadline_sec` setting. A command or
-  a service of the submission still running at the deadline ends the run as a 0, also when the deadline arrives
-  while the grader's own code is waiting on it. A deadline reached in the grader's own code while nothing of the
-  submission runs is a fault. When no time is left before the submission's next step, the run ends as its failure
-  if its commands and services ran for most of the time that has passed, and as a fault if the grader's work used it.
+- `deadline`: seconds within which an outcome must be written; defaults to the `deadline_sec` setting.
+- `on_deadline`: how a run that reaches the deadline ends; defaults to the `on_deadline` setting. With `"zero"` it
+  scores 0, and the reason says whether the submission was running or the grader's own code was. With `"error"`
+  it ends without a reward. Either way it makes no difference which code was running: a command cut short, a
+  request that ran out of time, no time left for the next step, and the grader's own code are all the deadline.
 - `scale`: `"binary"` or `"continuous"`; defaults to the `scale` setting.
 - `selfcheck`: verify the boundary when the first session opens, before any of the submission's code runs. A failure
   is a fault. The kit's own unpacking of a change or a delivery runs in a session too, so only a grader that takes
@@ -166,9 +168,10 @@ How `main` ends decides the outcome:
 Check names become the test names in `ctrf.json`. Keep the names that anything downstream matches on. Every check is
 also printed, one line each, so the verifier's log shows what ran.
 
-A grader that waits on a helper process of its own, with no command or service of the submission running, should
-limit that wait to `outcome.remaining()`. Otherwise the deadline arrives in the grader's code with nothing of the
-submission to hold responsible, which is a fault and not a 0.
+A command's own `timeout` is separate from the deadline: a command stopped at its timeout returns with `timed_out`
+set, and the grader decides what that means. The deadline is the limit on the whole run. A task whose honest
+solutions may be slowed by the machine and not by their own work, and that would sooner lose such a run than score
+it 0, sets `on_deadline = "error"`.
 
 ## `verifier_kit.intake`
 
@@ -193,6 +196,7 @@ Outcomes:
 | The changed or delivered files could not be read by the agent's own user | `Fail`. |
 | The change reaches a Git-ignored file of the verifier's checkout outside the graded paths | `Fail`. |
 | More files or bytes delivered than allowed, or an archive that cannot be read | `Fail`. |
+| A link on the graded paths, when the task sets `allow_symlinks = false` | `Fail`. |
 | No record from the collect step, or a record that does not match the capture | `Fault`. |
 | The verifier's checkout is not clean, or not at the baseline | `Fault`. |
 
@@ -207,6 +211,10 @@ may lie in such a folder should say in its instruction that ignored files are no
 
 A link inside the tree is kept as the change made it, even when its target is missing. Root-run code of the grader
 that reads a graded path should use `session.read` or `verifier_kit.files`, which never follow a link.
+
+A task may refuse links altogether with `allow_symlinks = false`. The stricter rule costs correct work its score
+whenever that work holds a link, so use it where a link on the graded paths has no honest purpose, and state the
+rule in the task's instruction: an agent cannot guess it.
 
 ## `verifier_kit.Session`
 
@@ -241,7 +249,7 @@ of short cases runs faster through one driver command that reports what each cas
 
 When `run` returns, no process the command started is left, unless a service of the same session is running. A command
 stopped at `timeout` returns with `timed_out` set. A command cut short by the grading deadline raises
-`DeadlineReached`, a `Fail`.
+`DeadlineReached`, which ends the run as `on_deadline` says.
 
 When a session closes, what its user still owns in the shared temporary folders (`/tmp`, `/var/tmp`, `/dev/shm`,
 `/dev/mqueue` and `/run/lock`) is removed, together with its System V shared memory, semaphores and message queues,
@@ -368,6 +376,9 @@ that refuse to run as root, such as a database server. It is never for the submi
 - `cwd`: defaults to the account's home folder.
 - `check`: a command that fails, or does not finish within `timeout` seconds, raises `Fault`, since a failure of
   the grader's own program says nothing about the submission. With `check=False` the `Result` is returned as it is.
+  Pass `check=False` for a command whose result depends on what the submission did, such as a query over data it
+  wrote: a missing table is then the submission's failure, and the grader scores it, where `check` would end the
+  run without a reward.
 
 The private paths are closed before the command starts, so the account cannot read them. The command's output goes
 to files, so a server it leaves running does not hold the grader; stop that server with another `run_as` call before
@@ -451,7 +462,8 @@ asked again, raises `Fault`.
 
 | Exception | Raised when | Unhandled, the run ends |
 |---|---|---|
-| `verifier_kit.Fail` | The submission caused it. Subclasses: `DeadlineReached`, `ServiceError`, `ServiceTimeout`, `NotReady`. | As a 0 with the reason. |
+| `verifier_kit.Fail` | The submission caused it. Subclasses: `ServiceError`, `ServiceTimeout`, `NotReady`. | As a 0 with the reason. |
+| `verifier_kit.DeadlineReached` | The grading deadline arrived. A `Fail`, so code that catches `Fail` catches it too. | As `on_deadline` says: a 0 by default, or without a reward. |
 | `verifier_kit.Fault` | Grading could not be completed. Subclasses: `BoundaryError`, `ConfigError`. | Without a reward. |
 | `verifier_kit.BoundaryError` | The boundary could not be set up, verified or cleaned up. | Without a reward. |
 | `verifier_kit.WorkerError` | The submission failed inside a `Worker`. | As a 0. |

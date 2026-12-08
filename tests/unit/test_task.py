@@ -63,6 +63,16 @@ def test_init_adds_the_kit_and_generates_everything(folder, wheel):
     assert check.run(folder) == []
 
 
+def test_the_graders_settings_carry_a_deadline_below_the_verifiers_time_limit(folder, wheel):
+    tasks.init(folder, wheel)
+    assert json.loads((folder / "tests" / "verifier-kit.json").read_text())["deadline_sec"] == 540
+    toml = (folder / "task.toml").read_text()
+    (folder / "task.toml").write_text(toml.replace("[verifier]\n", "[verifier]\ntimeout_sec = 1800.0\n", 1))
+    tasks.sync(folder)
+    settings = json.loads((folder / "tests" / "verifier-kit.json").read_text())
+    assert settings["deadline_sec"] == 1740 and settings["on_deadline"] == "zero"
+
+
 def test_sync_follows_the_settings_and_is_idempotent(folder, wheel):
     tasks.init(folder, wheel)
     text = (folder / "task.toml").read_text().replace('graded = ["src/**"]', 'graded = ["lib/**"]')
@@ -128,11 +138,13 @@ def test_privilege_code_is_looked_for_where_grading_runs(folder, wheel):
     )
     (tests / "notes.md").write_text("Start it with sudo, or su - postgres.\n")
     assert check.run(folder) == []
-    (tests / "db.sh").write_text('su postgres -c "pg_ctl start"\n')
+    (tests / "db.sh").write_text('su postgres -c "pg_ctl start"\nsu postgres -s /bin/sh -c "psql -l"\n')
     (tests / "deploy.py").write_text(
         'SU = "/bin/su"\nresult = "issue"\nLANGUAGES = [("su", "Sundanese"), ("sv", "Swedish")]\n'
+        'subprocess.run(["su", "nobody", "-c", command])\n'
     )
-    assert {(item.file, item.line) for item in check.run(folder)} == {("tests/db.sh", 1), ("tests/deploy.py", 1)}
+    found = {(item.file, item.line) for item in check.run(folder)}
+    assert found == {("tests/db.sh", 1), ("tests/db.sh", 2), ("tests/deploy.py", 1), ("tests/deploy.py", 4)}
 
 
 def test_update_replaces_untouched_templates_and_merges_edited_ones(folder, wheel, monkeypatch):

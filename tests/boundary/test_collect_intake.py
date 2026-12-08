@@ -285,6 +285,51 @@ def test_a_link_out_of_the_tree_is_put_back_and_one_inside_is_kept(settings, rep
     }
 
 
+def test_a_folder_replaced_by_a_link_out_of_the_tree_leads_nowhere(settings, repositories):
+    """The folder's files are gone, as the change says; the link that took its place is not kept."""
+    work, clean, baseline = repositories
+    sh("rm -rf docs && ln -s /etc docs && printf 'def a():\n    return 10\n' > src/a.py", user="agent", cwd=work)
+    run_collect(settings, baseline, work, graded=["**"])
+    settings(intake="patch", root=str(clean), baseline=baseline, graded=["**"], agent_user="agent")
+    intake.apply()
+    assert not os.path.lexists(clean / "docs") and (clean / "src" / "a.py").read_text() == "def a():\n    return 10\n"
+    from verifier_kit import outcome
+
+    assert "docs (a link out of the tree)" in outcome._run.details["intake"]["ignored_paths"]
+
+
+def test_with_links_refused_a_link_on_the_graded_paths_scores_zero(settings, repositories):
+    """The strict rule does not ask where a link leads: one that stays inside the tree is refused as well."""
+    work, clean, baseline = repositories
+    sh("ln -s a.py src/inner && printf 'def a():\n    return 10\n' > src/a.py", user="agent", cwd=work)
+    run_collect(settings, baseline, work)
+    settings(
+        intake="patch", root=str(clean), baseline=baseline, graded=["src/**"], agent_user="agent", allow_symlinks=False
+    )
+    with pytest.raises(Fail, match="symbolic links") as refused:
+        intake.apply()
+    assert refused.value.details["paths"] == ["src/inner"]
+
+
+def test_with_links_refused_a_link_the_repository_already_held_costs_nothing(settings, repositories):
+    work, clean, _ = repositories
+    sh(f"chown -R root:root {work}")  # Git fetches only from a repository of the caller's own
+    os.symlink("a.py", work / "src" / "alias")
+    git("add", "-A", cwd=work)
+    git("commit", "-q", "-m", "a link of the repository's own", cwd=work)
+    baseline = git("rev-parse", "HEAD", cwd=work).decode().strip()
+    git("pull", "-q", "--ff-only", cwd=clean)
+    sh(f"chown -R agent:agent {work}")
+    sh("printf 'def a():\n    return 10\n' > src/a.py", user="agent", cwd=work)
+    run_collect(settings, baseline, work)
+    settings(
+        intake="patch", root=str(clean), baseline=baseline, graded=["src/**"], agent_user="agent", allow_symlinks=False
+    )
+    intake.apply()
+    assert os.readlink(clean / "src" / "alias") == "a.py"
+    assert (clean / "src" / "a.py").read_text() == "def a():\n    return 10\n"
+
+
 def test_a_new_file_is_captured_beside_an_excluding_pattern(settings, repositories):
     """Given such a pattern, `git add` in several versions of Git leaves new files out of the index."""
     work, _, baseline = repositories
@@ -519,6 +564,12 @@ def test_only_the_graded_paths_are_packed_and_unpacked(settings, delivery, agent
     noted = outcome._run.details["intake"]
     assert noted["files"] == 2 and any(name.startswith("src/leak.py") for name in noted["ignored_paths"])
     assert "src/notes.txt" in noted["ignored_paths"]
+
+
+def test_with_links_refused_a_delivered_link_scores_zero(settings, delivery, agent):
+    collect_files(settings, delivery, exclude=["node_modules"], allow_symlinks=False)
+    with pytest.raises(Fail, match="symbolic link"):
+        intake.files()
 
 
 def test_a_delivery_over_the_limits_scores_zero(settings, delivery, agent):

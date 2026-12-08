@@ -12,10 +12,9 @@ from importlib import import_module
 from typing import Any
 
 from verifier_kit._version import __version__
-from verifier_kit.errors import BoundaryError, Fail, Fault
+from verifier_kit.errors import BoundaryError, DeadlineReached, Fail, Fault
 
 _LAZY = {
-    "DeadlineReached": "verifier_kit.session",
     "Limits": "verifier_kit.session",
     "NotReady": "verifier_kit.service",
     "Result": "verifier_kit.session",
@@ -31,7 +30,7 @@ _LAZY = {
     "run_as": "verifier_kit.account",
 }
 
-__all__ = ["BoundaryError", "Fail", "Fault", "__version__", *sorted(_LAZY)]
+__all__ = ["BoundaryError", "DeadlineReached", "Fail", "Fault", "__version__", *sorted(_LAZY)]
 
 
 def __getattr__(name: str) -> Any:
