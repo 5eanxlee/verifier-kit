@@ -3,7 +3,7 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "vision"
+name = "verifier-kit"
 dynamic = ["version"]
 description = "A grading kit for agent tasks that run on Harbor."
 readme = "README.md"
@@ -24,13 +24,13 @@ classifiers = [
 judge = ["harbor-rewardkit>=0.2.4"]
 
 [project.scripts]
-vision = "vision.cli:main"
+verify = "verifier_kit.cli:main"
 
 [tool.hatch.version]
-path = "src/vision/_version.py"
+path = "src/verifier_kit/_version.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/vision"]
+packages = ["src/verifier_kit"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -38,7 +38,7 @@ pythonpath = ["src", "tests/boundary"]
 
 [tool.ruff]
 line-length = 120
-extend-exclude = ["src/vision/_vendor"]
+extend-exclude = ["src/verifier_kit/_vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]

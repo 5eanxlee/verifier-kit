@@ -1,13 +1,13 @@
-"""Vision's checks as rules for ``harbor lint``.
+"""The kit's checks as rules for ``harbor lint``.
 
 Name this module's rules in a dataset's ``dataset.toml``, through a small file
 that imports them::
 
-    # lint/vision_rules.py
-    from vision.lint import *
+    # lint/verifier_kit_rules.py
+    from verifier_kit.lint import *
 
     [metadata.harbor.lint]
-    rules = ["lint/vision_rules.py"]
+    rules = ["lint/verifier_kit_rules.py"]
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from harbor.lint.rules import Finding, Location, rule
 
-from vision import check
+from verifier_kit import check
 
 __all__ = []
 

@@ -2,7 +2,7 @@
 
 import json
 
-from vision import Session, grade, intake, outcome
+from verifier_kit import Session, grade, intake, outcome
 
 CASES = {
     "mixed rows": [[1, 2], [], [-3, 1]],

@@ -28,9 +28,9 @@ from dataclasses import dataclass
 from http import client as _http_client
 from typing import TYPE_CHECKING, Any
 
-from vision import outcome
-from vision.errors import BoundaryError, Fail
-from vision.session import (
+from verifier_kit import outcome
+from verifier_kit.errors import BoundaryError, Fail
+from verifier_kit.session import (
     _REAP_SECONDS,
     DeadlineReached,
     Result,
@@ -44,7 +44,7 @@ from vision.session import (
 )
 
 if TYPE_CHECKING:
-    from vision.session import Session
+    from verifier_kit.session import Session
 
 __all__ = ["NotReady", "Response", "Service", "ServiceError", "ServiceTimeout", "http"]
 
@@ -72,10 +72,10 @@ def _bounded(timeout: float) -> tuple[float, bool]:
 
 
 class Service:
-    """A program started by :meth:`vision.Session.service`.
+    """A program started by :meth:`verifier_kit.Session.service`.
 
     ``ready`` is a callable taking the service and returning True once it can
-    be used; :mod:`vision.ready` has the common ones. It is polled for up to
+    be used; :mod:`verifier_kit.ready` has the common ones. It is polled for up to
     ``ready_timeout`` seconds, and a service that exits or stays unready raises
     :class:`NotReady`, which ends an unhandled run as a 0.
     """
@@ -164,6 +164,7 @@ class Service:
             raise
         self._scope = scope
         self.session._services.add(self)
+        outcome._began()
         try:
             self._await_ready()
         except BaseException:
@@ -288,7 +289,6 @@ class Service:
                     raise BoundaryError("a stopped service could not be reaped; discard the container")
             self._process.returncode = os.waitstatus_to_exitcode(self._status)
             elapsed = time.monotonic() - self._started
-            outcome._charge(elapsed)
             errors, _ = _contents(self._err, session.limits.output_bytes)
             _check_started(self._marker, errors)
             output, truncated = (
@@ -306,6 +306,7 @@ class Service:
             )
             return self._result
         finally:
+            outcome._ended()
             scope.close()
 
     def _abandon(self) -> None:
@@ -317,6 +318,7 @@ class Service:
                     self._status, self._usage = _wait(self._process.pid, _REAP_SECONDS)
                 self._process.returncode = os.waitstatus_to_exitcode(self._status) if self._status is not None else -9
             finally:
+                outcome._ended()
                 scope.close()
 
     def _need_pipe(self) -> None:

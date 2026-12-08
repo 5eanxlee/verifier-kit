@@ -1,8 +1,9 @@
+import re
 import tomllib
 
 import pytest
 
-from vision import collect, config
+from verifier_kit import collect, config
 
 PATCH = {"intake": "patch", "root": "/app", "baseline": "0123abc", "graded": ["src/**"]}
 
@@ -47,11 +48,11 @@ def test_settings_round_trip_through_json(tmp_path):
         },
         agent_user="agent",
     )
-    path = tmp_path / "vision.json"
+    path = tmp_path / "verifier-kit.json"
     path.write_text(original.to_json())
     assert config.load(path) == original
     assert config.load(tmp_path / "absent.json", required=False) == config.Config()
-    with pytest.raises(config.ConfigError, match="vision sync"):
+    with pytest.raises(config.ConfigError, match="verify sync"):
         config.load(tmp_path / "absent.json")
 
 
@@ -64,12 +65,28 @@ def test_the_generated_block_is_valid_toml_with_one_root_hook():
     script = hook["command"]
     assert "kill -STOP -1" in script and "kill -9" not in script and "user=agent" in script
     assert '":(glob)src/**" ":(glob,exclude)src/gen/**"' in script
-    assert "@" not in script.replace("git@", "")
+    assert not re.search(r"@[A-Z]+@", script)
+
+
+def test_git_add_is_given_the_graded_patterns_alone():
+    """Several versions of Git leave new files out when an excluding pattern stands beside the graded ones."""
+    settings = config.from_mapping({**PATCH, "ignored": ["**/*.pyd", "src/gen/**", "vendor"]}, agent_user="agent")
+    script = collect.script(settings)
+    (added,) = [line for line in script.splitlines() if line.lstrip().startswith("git add")]
+    assert "exclude" not in added and added.strip() == 'git add -A --ignore-errors -- "$spec" >&2'
+    (compared,) = [line for line in script.splitlines() if line.startswith("git diff")]
+    assert compared.endswith(
+        '-- ":(glob)src/**" ":(glob,exclude)**/*.pyd" ":(glob,exclude)src/gen/**" ":(glob,exclude)vendor" || exit 84'
+    )
+    # Only the patterns that name whole folders can be given to Git's exclude file without changing what they cover.
+    assert collect.folders(settings.ignored) == ["/src/gen/**", "/vendor"]
+    assert 'printf "%s\\n" "/src/gen/**" "/vendor" > "$GIT_DIR/info/exclude"' in script
+    assert "info/exclude" not in collect.script(config.from_mapping({**PATCH, "ignored": ["**/*.pyd"]}))
 
 
 def test_a_root_agent_is_not_stopped_unless_asked():
     script = collect.script(config.from_mapping(PATCH))
-    assert "kill -STOP" not in script and "as_agent" not in script and '/bin/sh -c "$inner"' in script
+    assert "kill -STOP" not in script and "as_agent" not in script and '/bin/sh -c "want=patch; $inner"' in script
     assert "kill -STOP -1" in collect.script(config.from_mapping({**PATCH, "stop": "all"}))
 
 

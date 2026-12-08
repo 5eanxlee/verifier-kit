@@ -2,15 +2,16 @@
 
 - [Settings](#settings)
 - [Files in a task](#files-in-a-task)
-- [The `vision` command](#the-vision-command)
-- [`vision.grade` and `vision.outcome`](#visiongrade-and-visionoutcome)
-- [`vision.intake`](#visionintake)
-- [`vision.Session`](#visionsession)
-- [`vision.Service` and `vision.ready`](#visionservice-and-visionready)
-- [`vision.Worker`](#visionworker)
-- [`vision.measure`](#visionmeasure)
-- [`vision.files`](#visionfiles)
-- [`vision.judge`](#visionjudge)
+- [The `verify` command](#the-verify-command)
+- [`verifier_kit.grade` and `verifier_kit.outcome`](#verifier_kitgrade-and-verifier_kitoutcome)
+- [`verifier_kit.intake`](#verifier_kitintake)
+- [`verifier_kit.Session`](#verifier_kitsession)
+- [`verifier_kit.Service` and `verifier_kit.ready`](#verifier_kitservice-and-verifier_kitready)
+- [`verifier_kit.Worker`](#verifier_kitworker)
+- [`verifier_kit.run_as`](#verifier_kitrun_as)
+- [`verifier_kit.measure`](#verifier_kitmeasure)
+- [`verifier_kit.files`](#verifier_kitfiles)
+- [`verifier_kit.judge`](#verifier_kitjudge)
 - [Errors](#errors)
 - [What the verifier writes](#what-the-verifier-writes)
 - [The capture folder](#the-capture-folder)
@@ -18,8 +19,8 @@
 
 ## Settings
 
-A task declares its settings in `task.toml` under `[metadata.vision]`. `vision sync` copies them to
-`tests/vision.json`, which the grader reads.
+A task declares its settings in `task.toml` under `[metadata.verifier-kit]`. `verify sync` copies them to
+`tests/verifier-kit.json`, which the grader reads.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -37,7 +38,7 @@ A task declares its settings in `task.toml` under `[metadata.vision]`. `vision s
 | `scale` | `"binary"` | `"binary"` for a reward of 0 or 1; `"continuous"` for any number from 0 to 1. |
 | `deadline_sec` | none | Seconds within which the grader must write an outcome. Set it below `[verifier].timeout_sec`. |
 | `private_paths` | `["/tests", "/logs/verifier"]` | Folders closed to the agent's code in the verifier. |
-| `[[metadata.vision.snapshot]]` | | A file a side service writes after the agent has finished: `service`, `command`, `path`, and optionally `user` and `timeout_sec` (120). |
+| `[[metadata.verifier-kit.snapshot]]` | | A file a side service writes after the agent has finished: `service`, `command`, `path`, and optionally `user` and `timeout_sec` (120). |
 
 Patterns follow the rules of Git's `:(glob)` pathspecs: `*` and `?` stay within one path segment, `**` spans any number
 of folders, and a pattern without wildcards names a file or everything below a folder. `src/**` covers every file
@@ -49,18 +50,18 @@ For `files`, the collect step packs the folders and files that the patterns name
 for `src/**/*.ts`, the whole root for `**/*.py`. Start patterns with a folder name where you can, and use `exclude`
 for dependency folders, so that leftovers neither travel nor count against the limits.
 
-The grader can read the settings with `vision.config.load()`, which returns them as an object with one attribute per
+The grader can read the settings with `verifier_kit.config.load()`, which returns them as an object with one attribute per
 key.
 
 ## Files in a task
 
 | Path | Written by | Notes |
 |---|---|---|
-| `tests/vision/vision-<version>-py3-none-any.whl` | `init`, `update` | The kit. The task's `tests/Dockerfile` installs it. |
-| `tests/vision/manifest.json` | `init`, `update` | The kit's version, the wheel's hash and the templates the task took. |
-| `tests/vision.json` | `sync` | The settings, for the grader. Copy it to `/tests/` in `tests/Dockerfile`. |
-| The block at the end of `task.toml` between `# vision:begin` and `# vision:end` | `sync` | The collect hooks and artifact entries. |
-| The lines in `tests/Dockerfile` between `# vision:begin install` and `# vision:end install` | `sync` | Install the kit and check the image can run it. Place them after Python is available. They use the `python3` found on `PATH` while the image builds, and `tests/test.sh` uses the one found when it runs; both must be the same interpreter. |
+| `tests/verifier-kit/verifier_kit-<version>-py3-none-any.whl` | `init`, `update` | The kit. The task's `tests/Dockerfile` installs it. |
+| `tests/verifier-kit/manifest.json` | `init`, `update` | The kit's version, the wheel's hash and the templates the task took. |
+| `tests/verifier-kit.json` | `sync` | The settings, for the grader. Copy it to `/tests/` in `tests/Dockerfile`. |
+| The block at the end of `task.toml` between `# verifier-kit:begin` and `# verifier-kit:end` | `sync` | The collect hooks and artifact entries. |
+| The lines in `tests/Dockerfile` between `# verifier-kit:begin install` and `# verifier-kit:end install` | `sync` | Install the kit and check the image can run it. Place them after Python is available. They use the `python3` found on `PATH` while the image builds, and `tests/test.sh` uses the one found when it runs; both must be the same interpreter. |
 | `tests/test.sh` | `init`; merged by `update` | The entry point. It runs `python3 -E -s /tests/grader.py`, so the grader can import modules beside it in `/tests` and nothing from the environment or the working folder. A task may add lines to it. |
 | `tests/grader.py` | `init` writes a starter | The task's own. |
 
@@ -75,50 +76,57 @@ already declares `/logs/artifacts` keeps its own entry.
 If the task pins a prebuilt verifier image in `[verifier.environment]`, Harbor does not build `tests/Dockerfile`:
 rebuild and repin the image after `init` or `update`, or the old grader keeps running.
 
-## The `vision` command
+## The `verify` command
 
-Run it as `python3 -m vision`, or through the launcher that `install.sh` puts in a dataset.
+Installing the kit with `pip` or `uv` provides `verify`. From a checkout of the kit, or in an image that only
+unpacked the wheel, the same command is `python3 -m verifier_kit`. In a dataset it is the launcher that `install.sh`
+puts there, `internal/verifier-kit/verify`.
 
 | Command | Does |
 |---|---|
-| `vision init TASK...` | Adds the kit to tasks that declare `[metadata.vision]`. Pass `--wheel` unless running from the wheel. |
-| `vision sync TASK...` | Rewrites the generated parts from the settings. Run it after changing them. |
-| `vision update TASK...` | Moves tasks to this version: replaces the wheel, merges templates three ways and syncs. A template whose edits collide with the kit's is left alone, the kit's version is written beside it as `<name>.vision-new`, and the command exits 1. |
-| `vision check TASK...` | Lists departures from the kit's rules and exits 1 if there are any. |
-| `vision capture TASK SOURCE OUT` | Writes the [capture folder](#the-capture-folder) the collect step would have written, from a patch file or a delivered file or folder already at hand. For grading a recording made before the task used the kit, or a piece of work without running an agent. |
-| `vision selfcheck` | In a verifier container: verifies the boundary. With `--image`: only checks that the image can run the kit. |
-| `vision version` | Prints the version. |
+| `verify init TASK...` | Adds the kit to tasks that declare `[metadata.verifier-kit]`. Pass `--wheel` unless running from the wheel. |
+| `verify sync TASK...` | Rewrites the generated parts from the settings. Run it after changing them. |
+| `verify update TASK...` | Moves tasks to this version: replaces the wheel, merges templates three ways and syncs. A template whose edits collide with the kit's is left alone, the kit's version is written beside it as `<name>.verifier-kit-new`, and the command exits 1. A task still under the kit's earlier name, Vision, is renamed first: its settings table, its generated parts, the kit's folder and the imports in its Python files. Whatever else in the task still says "vision" is listed. |
+| `verify check TASK...` | Lists departures from the kit's rules and exits 1 if there are any. |
+| `verify capture TASK SOURCE OUT` | Writes the [capture folder](#the-capture-folder) the collect step would have written, from a patch file or a delivered file or folder already at hand. For grading a recording made before the task used the kit, or a piece of work without running an agent. |
+| `verify selfcheck` | In a verifier container: verifies the boundary. With `--image`: only checks that the image can run the kit. |
+| `verify version` | Prints the version. |
 
 A path may be a task folder or a folder of tasks.
 
 The install lines call the `python3` that is first on `PATH` when the image builds. `tests/test.sh` must run the same
 one.
 
-The rules `check` applies, each also a `harbor lint` rule through `vision.lint`:
+The rules `check` applies, each also a `harbor lint` rule through `verifier_kit.lint`:
 
 | Rule | Requires |
 |---|---|
-| `vision/installed` | Exactly one kit wheel, matching its manifest and the released wheel of that version. |
-| `vision/in-sync` | The generated parts match the settings. |
-| `vision/reward-written-by-kit` | No code of the task under `tests/` writes `reward.txt` or `reward.json`. |
-| `vision/no-privilege-code` | No code of the task under `tests/` drops privileges by hand (`setpriv`, `runuser`, `su`, `os.setuid`, ...). |
-| `vision/separate-verifier` | `[verifier]` uses `environment_mode = "separate"` and runs as root. |
-| `vision/entry-point` | `tests/test.sh` exists and a file under `tests/` passes a grader to `vision.grade()`. |
+| `verifier-kit/installed` | Exactly one kit wheel, matching its manifest and the released wheel of that version. |
+| `verifier-kit/in-sync` | The generated parts match the settings. |
+| `verifier-kit/reward-written-by-kit` | No script of the task under `tests/` writes `reward.txt` or `reward.json`. |
+| `verifier-kit/no-privilege-code` | No script of the task under `tests/` drops privileges by hand (`setpriv`, `runuser`, `su`, `os.setuid`, ...). The submission runs through `Worker`, `Session` or `Service`, and a program of the grader's own that needs a system account through `run_as`. |
+| `verifier-kit/separate-verifier` | `[verifier]` uses `environment_mode = "separate"` and runs as root. |
+| `verifier-kit/entry-point` | `tests/test.sh` runs the file that passes a grader to `verifier_kit.grade()`, itself or through scripts it names. A task moved to the kit that kept its old `test.sh` fails this rule. |
 
-## `vision.grade` and `vision.outcome`
+The two rules about code read the scripts under `tests/`: files ending in `.py`, `.sh` or `.bash`, and files whose
+first line names an interpreter. A `Dockerfile` is not read, since its steps run when the image is built and not when
+the task is graded.
+
+## `verifier_kit.grade` and `verifier_kit.outcome`
 
 ```python
-from vision import grade, outcome
+from verifier_kit import grade, outcome
 ```
 
 **`grade(main, *, deadline=None, scale=None, selfcheck=True)`** runs the grader function `main`, writes the outcome
 and exits. Call it once, at the end of `tests/grader.py`. Nothing is written until `main` has returned and every
 session it opened is closed and confirmed empty.
 
-- `deadline`: seconds within which an outcome must be written; defaults to the `deadline_sec` setting. A command of
-  the submission still running at the deadline ends the run as a 0. A deadline reached in the grader's own code is a
-  fault. When no time is left before the submission's next step, the run ends as its failure if its own commands
-  used most of the time that has passed, and as a fault if the grader's work did.
+- `deadline`: seconds within which an outcome must be written; defaults to the `deadline_sec` setting. A command or
+  a service of the submission still running at the deadline ends the run as a 0, also when the deadline arrives
+  while the grader's own code is waiting on it. A deadline reached in the grader's own code while nothing of the
+  submission runs is a fault. When no time is left before the submission's next step, the run ends as its failure
+  if its commands and services ran for most of the time that has passed, and as a fault if the grader's work used it.
 - `scale`: `"binary"` or `"continuous"`; defaults to the `scale` setting.
 - `selfcheck`: verify the boundary when the first session opens, before any of the submission's code runs. A failure
   is a fault. The kit's own unpacking of a change or a delivery runs in a session too, so only a grader that takes
@@ -130,8 +138,8 @@ How `main` ends decides the outcome:
 |---|---|
 | `outcome.decide(passed=True)` or `outcome.decide(score=x)` | That score. |
 | `outcome.decide()`, or returning after recording checks | 1 when every recorded check passed, else 0. |
-| `outcome.fail(reason)`, or any unhandled `vision.Fail` | 0, with the reason recorded. |
-| `outcome.fault(reason)`, an unhandled `vision.Fault`, or any other exception | No reward. |
+| `outcome.fail(reason)`, or any unhandled `verifier_kit.Fail` | 0, with the reason recorded. |
+| `outcome.fault(reason)`, an unhandled `verifier_kit.Fault`, or any other exception | No reward. |
 | Returning with no check recorded, or exiting | No reward. |
 
 | Function | Does |
@@ -158,19 +166,19 @@ How `main` ends decides the outcome:
 Check names become the test names in `ctrf.json`. Keep the names that anything downstream matches on. Every check is
 also printed, one line each, so the verifier's log shows what ran.
 
-A grader that waits on a helper process of its own while the submission works should limit that wait to
-`outcome.remaining()`. Otherwise a slow submission lets the deadline arrive in the grader's code, which is a fault and
-not a 0.
+A grader that waits on a helper process of its own, with no command or service of the submission running, should
+limit that wait to `outcome.remaining()`. Otherwise the deadline arrives in the grader's code with nothing of the
+submission to hold responsible, which is a fault and not a 0.
 
-## `vision.intake`
+## `verifier_kit.intake`
 
 ```python
-from vision import intake
+from verifier_kit import intake
 ```
 
 | Function | Does |
 |---|---|
-| `intake.apply(*, tree=None)` | For `intake = "patch"`. Checks the collect step's record, applies the captured change to the verifier's clean checkout (`tree`, default `root`) as a throwaway user, puts back every path outside the graded ones and returns the folder, owned by root. The checkout must be at `baseline` with nothing changed. Files of the checkout that Git ignores, such as installed dependencies or a build folder, are the grader's own and stay as they are. |
+| `intake.apply(*, tree=None)` | For `intake = "patch"`. Checks the collect step's record, applies the captured change to the verifier's clean checkout (`tree`, default `root`) as a throwaway user, puts back every path outside the graded ones, and every graded path the change turned into a link to somewhere outside the tree, and returns the folder, owned by root. The checkout must be at `baseline` with nothing changed. Files of the checkout that Git ignores, such as installed dependencies or a build folder, are the grader's own and stay as they are. |
 | `intake.files()` | For `intake = "files"` and `"file"`. Unpacks the delivery at `root` and returns a `Delivered`. For `files`, `root` becomes a folder holding exactly the delivered entries on the graded paths: regular files, the folders around them, and links that stay inside it. For `file`, `root` is the one delivered file, or absent. Whatever the verifier's image held at `root` is removed first. Iterate the result for the names of the regular files; `read(name, max_bytes=...)` returns bytes or `None`; `path(name)` is the file's location; `sizes` maps names to sizes; `root` is the folder. |
 | `intake.snapshot(path)` | The file a side service wrote, as a `Path`. |
 | `intake.apply_patch(patch, *, tree=None)` | Applies one of the grader's own patches, such as hidden tests, to the tree. Git reads no setting from the tree while it does, so it is safe after a session owned the tree. |
@@ -190,12 +198,20 @@ Outcomes:
 
 The details file lists the paths that were ignored: for a patch, those put back; for files, the entries not graded
 and any link or special file that could not be unpacked safely. The collect step already limits a change to the
-graded paths, so for a patch the list is normally empty.
+graded paths, so for a patch the list normally holds only links out of the tree, each marked as one.
 
-## `vision.Session`
+A change is captured as Git sees it, so a new file that the repository's `.gitignore` files cover is not part of it,
+as it would not be part of a commit. The details list such files on the graded paths as `gitignored_paths`, so that
+a source file placed in an ignored folder such as `build/` is not lost without a trace. A task whose graded source
+may lie in such a folder should say in its instruction that ignored files are not graded.
+
+A link inside the tree is kept as the change made it, even when its target is missing. Root-run code of the grader
+that reads a graded path should use `session.read` or `verifier_kit.files`, which never follow a link.
+
+## `verifier_kit.Session`
 
 ```python
-from vision import Limits, Session
+from verifier_kit import Limits, Session
 ```
 
 **`Session(tree=None, *, owner="session", env=None, limits=None, private_paths=None)`** is a throwaway unprivileged
@@ -221,14 +237,20 @@ of short cases runs faster through one driver command that reports what each cas
 | `session.service(command, **options)` | Returns a `Service`. |
 | `session.read(relative, *, max_bytes=...)` | A regular file below the tree as bytes, read without following links, or `None`. For a file under the home folder, use `files.read(session.home, relative)` before the session closes. |
 | `session.uid`, `session.home`, `session.tree` | The user's id, its home folder and the tree. The home folder is the user's own and is deleted when the session closes. To give the user inputs it can read and not change, keep them in a folder root owns outside the private paths and pass its path. To hand the user a folder of its own, such as a warm build cache or one writable folder inside a root-owned tree, copy or pick the folder and call `files.chown_tree(folder, session.uid, session.uid)`. |
-| `session.close()` | Kills everything the user started and releases the user. `with` calls it. |
+| `session.close()` | Kills everything the user started, removes what it left in the shared folders and releases the user. `with` calls it. |
 
 When `run` returns, no process the command started is left, unless a service of the same session is running. A command
 stopped at `timeout` returns with `timed_out` set. A command cut short by the grading deadline raises
 `DeadlineReached`, a `Fail`.
 
-Sessions may be used from several threads, one thread to a session. `submission_seconds` in the details then adds up
-the sessions' times and can exceed the time on the clock.
+When a session closes, what its user still owns in the shared temporary folders (`/tmp`, `/var/tmp`, `/dev/shm`,
+`/dev/mqueue` and `/run/lock`) is removed, together with its System V shared memory, semaphores and message queues,
+so that nothing passes from one session to the next. The session's tree is kept, wherever it lies. A folder below a
+folder of root's that other users cannot write to is never touched either. Read anything else the user wrote there
+before the session closes, or take it over first with `files.chown_tree(folder, 0, 0)`.
+
+Sessions may be used from several threads, one thread to a session. `submission_seconds` in the details is the time
+during which any command or service of the submission was running, so sessions that overlap are not counted twice.
 
 Once a session has owned a tree, the tree's repository and build files are the submission's. Run nothing as root in
 that tree that reads settings from it, such as Git or a build tool: use another session, or `intake.apply_patch`
@@ -251,14 +273,14 @@ and `intake.restore`, which read none.
 `processes` below any cap the container itself puts on processes, or a fork bomb can use the container up and end the
 run as a fault. A limit above the container's own is refused when the session opens.
 `address_space_bytes` caps virtual memory per process; leave it unset for runtimes that reserve large address ranges,
-such as Go, the JVM and Node. Total memory and total disk use are not limited by Vision; the container's own limits
+such as Go, the JVM and Node. Total memory and total disk use are not limited by the kit; the container's own limits
 apply.
 
-## `vision.Service` and `vision.ready`
+## `verifier_kit.Service` and `verifier_kit.ready`
 
 ```python
-from vision import ready
-from vision.service import http
+from verifier_kit import ready
+from verifier_kit.service import http
 
 with session.service("./server --port 8080", ready=ready.port(8080), ready_timeout=60) as server:
     reply = http("GET", "http://127.0.0.1:8080/items", timeout=5)
@@ -278,7 +300,7 @@ leaving the block stops it and everything it started.
 | `service.read(size, *, timeout=10)` | With `pipe=True`: exactly `size` bytes, for protocols framed by length. |
 | `service.request(line, *, timeout=10)` | With `pipe=True`: sends one line and returns the next line it writes, within `timeout` in all. |
 
-`ready` is any callable that takes the service and returns a bool. `vision.ready` has:
+`ready` is any callable that takes the service and returns a bool. `verifier_kit.ready` has:
 
 | Function | Ready once |
 |---|---|
@@ -292,7 +314,7 @@ a `Response` with `status`, `headers` and `body`. `timeout` covers the whole exc
 
 A service that exits or is not ready in time raises `NotReady`. A request that is refused or answers with too much
 raises `ServiceError`, and one that runs out of time raises its subclass `ServiceTimeout`. All three import from
-`vision` and are `Fail`s: unhandled, they end the run as a 0. Catch them where a slow or broken service should only
+`verifier_kit` and are `Fail`s: unhandled, they end the run as a 0. Catch them where a slow or broken service should only
 fail one check.
 
 With `pipe=True` the channel is the program's own standard input and output. A driver that loads the submission's code
@@ -300,10 +322,10 @@ into its own process should keep the channel to itself: duplicate descriptors 0 
 `/dev/null`, and only then import the submission, so that nothing the submission prints lands in the conversation.
 Standard error is kept in a file and counts against the session's `file_bytes`.
 
-## `vision.Worker`
+## `verifier_kit.Worker`
 
 ```python
-from vision import Worker
+from verifier_kit import Worker
 
 result = Worker().run(
     "python3 parse.py input.bin", files=[script, sample], stdin=b"", outputs=["out.json"], timeout_sec=10
@@ -324,12 +346,37 @@ copied in counts as the submission's, so make sure the grader's own helper files
 Use `Worker` for scripts, small programs and parsers of risky files. Use `Session` when several commands share a
 prepared folder, when the folder is too large to copy for each call, or when limits or measurements are needed.
 A command run by `Worker` cannot reopen its standard streams by path; use a `Session` for scripts that write to
-`/dev/stderr`.
+`/dev/stderr`. What a worker's user left in the shared temporary folders is removed after each call, as for a
+session.
 
-## `vision.measure`
+## `verifier_kit.run_as`
 
 ```python
-from vision import measure
+from verifier_kit import run_as
+
+run_as("postgres", "pg_ctl -D /var/lib/grader/data -l /var/log/grader/db.log -w start", timeout=120)
+```
+
+**`run_as(user, command, *, timeout, env=None, cwd=None, stdin=b"", check=True)`** runs one of the grader's own
+commands as a system account of the verifier's image, and returns a `Result`. It is for programs of the grader's
+that refuse to run as root, such as a database server. It is never for the submission's code.
+
+- `user`: an account of the image other than root.
+- `command`: a string runs under `/bin/sh -c`; a sequence runs as given.
+- `env`: added to a minimal environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`). Nothing is inherited, so a key
+  the verifier was given never reaches a server that the submission can query.
+- `cwd`: defaults to the account's home folder.
+- `check`: a command that fails, or does not finish within `timeout` seconds, raises `Fault`, since a failure of
+  the grader's own program says nothing about the submission. With `check=False` the `Result` is returned as it is.
+
+The private paths are closed before the command starts, so the account cannot read them. The command's output goes
+to files, so a server it leaves running does not hold the grader; stop that server with another `run_as` call before
+the grader ends.
+
+## `verifier_kit.measure`
+
+```python
+from verifier_kit import measure
 
 mine = measure.sample(session, "./bench", timeout=120, repeat=5, warmup=1)
 ```
@@ -345,7 +392,7 @@ unmeasured and `repeat` times measured, stopping at the first measured failure, 
 
 Take a baseline in the same run on the same machine and compare ratios. Thresholds belong to the task.
 
-## `vision.files`
+## `verifier_kit.files`
 
 Functions for root-run code that touches a tree the submission wrote or patched. Each takes a trusted `root` and a path
 relative to it, and never follows a link below the root.
@@ -361,10 +408,10 @@ relative to it, and never follows a link below the root.
 | `files.chown_tree(root, uid, gid, *, read_only=False, skip=())` | Gives a tree to one user without following links. With `read_only`, every other user may read it and enter its folders but not change it: `files.chown_tree(staged, 0, 0, read_only=True)` prepares one folder that several sessions run in. `skip` names entries directly below the root to leave alone. |
 | `files.matches(path, patterns)`, `files.graded(path, graded_patterns, ignored_patterns=())` | Pattern matching as used for `graded` and `ignored`. |
 
-## `vision.judge`
+## `verifier_kit.judge`
 
 ```python
-from vision import judge
+from verifier_kit import judge
 
 result = judge.ask(
     criteria, request=request, files=["/app/reply.md"], model="anthropic/claude-opus-5-5", samples=3
@@ -404,11 +451,11 @@ asked again, raises `Fault`.
 
 | Exception | Raised when | Unhandled, the run ends |
 |---|---|---|
-| `vision.Fail` | The submission caused it. Subclasses: `DeadlineReached`, `ServiceError`, `ServiceTimeout`, `NotReady`. | As a 0 with the reason. |
-| `vision.Fault` | Grading could not be completed. Subclasses: `BoundaryError`, `ConfigError`. | Without a reward. |
-| `vision.BoundaryError` | The boundary could not be set up, verified or cleaned up. | Without a reward. |
-| `vision.WorkerError` | The submission failed inside a `Worker`. | As a 0. |
-| `vision.WorkerSetupError` | A `Worker`'s boundary failed. | Without a reward. |
+| `verifier_kit.Fail` | The submission caused it. Subclasses: `DeadlineReached`, `ServiceError`, `ServiceTimeout`, `NotReady`. | As a 0 with the reason. |
+| `verifier_kit.Fault` | Grading could not be completed. Subclasses: `BoundaryError`, `ConfigError`. | Without a reward. |
+| `verifier_kit.BoundaryError` | The boundary could not be set up, verified or cleaned up. | Without a reward. |
+| `verifier_kit.WorkerError` | The submission failed inside a `Worker`. | As a 0. |
+| `verifier_kit.WorkerSetupError` | A `Worker`'s boundary failed. | Without a reward. |
 
 ## What the verifier writes
 
@@ -426,23 +473,27 @@ The verifier's log, `test-stdout.txt`, has one line per check and a last line wi
 
 ## The capture folder
 
-The collect step writes `/logs/artifacts/vision/` in the agent's container, and Harbor copies it to the same path in
+The collect step writes `/logs/artifacts/verifier-kit/` in the agent's container, and Harbor copies it to the same path in
 the verifier.
 
 | File | Holds |
 |---|---|
-| `capture.json` | The record: `vision` (the kit's version), `kind` (`patch`, `files` or `file`), `baseline`, `status` (`captured` or `refused`), `reason`, `stopped` (`user`, `all` or `none`), `bytes` and `sha256` of the patch or archive, and `files`, the number of entries in the archive. |
+| `capture.json` | The record: `verifier-kit` (the kit's version), `kind` (`patch`, `files` or `file`), `baseline`, `status` (`captured` or `refused`), `reason`, `stopped` (`user`, `all` or `none`), `bytes` and `sha256` of the patch or archive, and `files`, the number of entries in the archive. |
 | `patch.diff` | For `patch`: the output of `git diff --binary --cached --no-renames <baseline> -- <graded paths>` after `git add -A` of those paths, computed in a fresh repository. A Git repository of its own inside the graded paths is not part of the change; `collect.log` names it. |
+| `gitignored.list` | For `patch`: the new files matching the `graded` patterns that the repository's `.gitignore` files kept out of the change, each name ended by a zero byte, up to 256 KiB. |
 | `files.tar` | For `files` and `file`: a plain tar archive of the graded entries, with names relative to `root` (for `file`, the one file under its own name). Absent when nothing was delivered. |
 | `collect.log` | What the capturing commands wrote to standard error. |
 
-`vision capture` writes the same folder on any machine, from a patch or a delivery already at hand. To regrade a trial
-recorded before the task used the kit, write it to `artifacts/logs/artifacts/vision/` in a copy of the trial folder,
+`verify capture` writes the same folder on any machine, from a patch or a delivery already at hand. To regrade a trial
+recorded before the task used the kit, write it to `artifacts/logs/artifacts/verifier-kit/` in a copy of the trial folder,
 then run `harbor trial regrade` on the copy.
+
+A trial collected while the kit was called Vision has its capture in `/logs/artifacts/vision/`. The grader reads it
+from there when the folder above holds no record, so such a trial can still be regraded.
 
 ## What the agent's image needs
 
-Nothing of Vision is installed there. The collect step is a POSIX shell script and uses `tar`, `head`, `wc`, `cut`,
+Nothing of the kit is installed there. The collect step is a POSIX shell script and uses `tar`, `head`, `wc`, `cut`,
 `tr`, `mv`, `rm`, `mkdir`, `cat`, `id`, `grep` and `sleep`; `sha256sum` when present; `git` for `intake = "patch"`;
 and, when the agent does not run as root, one of `setpriv`, `runuser` or `su` to act as the agent's user.
 

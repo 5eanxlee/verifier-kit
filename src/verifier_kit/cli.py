@@ -1,4 +1,4 @@
-"""The ``vision`` command: ``python3 -m vision <command>``."""
+"""The ``verify`` command: ``python3 -m verifier_kit <command>``."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from vision._version import __version__
+from verifier_kit._version import __version__
 
 
 def _tasks(paths: list[str]) -> list[Path]:
@@ -20,12 +20,12 @@ def _tasks(paths: list[str]) -> list[Path]:
         elif path.is_dir():
             found.extend(sorted(child for child in path.iterdir() if (child / "task.toml").is_file()))
         else:
-            raise SystemExit(f"vision: {raw} is not a task folder or a folder of tasks")
+            raise SystemExit(f"verify: {raw} is not a task folder or a folder of tasks")
     return found
 
 
 def _selfcheck(image: bool) -> int:
-    from vision.errors import BoundaryError
+    from verifier_kit.errors import BoundaryError
 
     if image:
         problems = []
@@ -36,31 +36,31 @@ def _selfcheck(image: bool) -> int:
         if sys.executable.startswith("/root/") or not os.stat(sys.executable).st_mode & 0o001:
             problems.append(f"{sys.executable} cannot be run by other users")
         try:
-            import vision.session  # noqa: F401
+            import verifier_kit.session  # noqa: F401
         except Exception as exc:
             problems.append(f"the kit does not import: {exc}")
         for problem in problems:
-            print(f"vision: {problem}", file=sys.stderr)
+            print(f"verify: {problem}", file=sys.stderr)
         if not problems:
-            print(f"vision {__version__} is installed")
+            print(f"verifier-kit {__version__} is installed")
         return 1 if problems else 0
-    from vision import selfcheck
+    from verifier_kit import selfcheck
 
     try:
         facts = selfcheck.run()
     except BoundaryError as exc:
-        print(f"vision: the boundary does not hold: {exc}", file=sys.stderr)
+        print(f"verify: the boundary does not hold: {exc}", file=sys.stderr)
         return 2
-    print(f"vision {__version__}: the boundary holds ({facts})")
+    print(f"verifier-kit {__version__}: the boundary holds ({facts})")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vision", description="A grading kit for agent tasks that run on Harbor.")
+    parser = argparse.ArgumentParser(prog="verify", description="A grading kit for agent tasks that run on Harbor.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("version", help="print the kit's version")
     for name, text in (
-        ("init", "add the kit to tasks that declare [metadata.vision]"),
+        ("init", "add the kit to tasks that declare [metadata.verifier-kit]"),
         ("sync", "rewrite the generated parts of tasks from their settings"),
         ("update", "move tasks to this version of the kit, merging templates"),
         ("check", "report where tasks depart from the kit's rules"),
@@ -83,14 +83,14 @@ def main(argv: list[str] | None = None) -> int:
     if options.command == "selfcheck":
         return _selfcheck(options.image)
 
-    from vision import check, config
-    from vision import task as tasks
+    from verifier_kit import check, config
+    from verifier_kit import task as tasks
 
     if options.command == "capture":
         try:
             tasks.capture(options.task, options.source, options.out)
         except (tasks.TaskError, config.ConfigError, OSError) as exc:
-            print(f"vision: {exc}", file=sys.stderr)
+            print(f"verify: {exc}", file=sys.stderr)
             return 1
         print(f"wrote {options.out}")
         return 0
@@ -109,7 +109,10 @@ def main(argv: list[str] | None = None) -> int:
                 for note in notes:
                     print(f"{folder}: {note}")
                 for name in conflicts:
-                    print(f"{folder}: CONFLICT in {name}; the kit's version is in {name}.vision-new", file=sys.stderr)
+                    print(
+                        f"{folder}: CONFLICT in {name}; the kit's version is in {name}.verifier-kit-new",
+                        file=sys.stderr,
+                    )
                     status = 1
             else:
                 for found in check.run(folder):

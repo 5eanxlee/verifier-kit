@@ -11,14 +11,14 @@ def run_grader(tmp_path, private, body, *, deadline=None):
     verifier = tmp_path / "verifier"
     script = tmp_path / "grader.py"
     script.write_text(
-        "from vision import Session, grade, outcome\n\n\ndef main():\n"
+        "from verifier_kit import Session, grade, outcome\n\n\ndef main():\n"
         + textwrap.indent(textwrap.dedent(body), "    ")
         + f"\n\ngrade(main, deadline={deadline!r}, scale='binary')\n"
     )
-    settings = tmp_path / "vision.json"
+    settings = tmp_path / "verifier-kit.json"
     settings.write_text(json.dumps({"private_paths": [str(private), str(verifier)]}))
     os.chmod(tmp_path, 0o755)
-    env = {**os.environ, "VISION_VERIFIER_DIR": str(verifier), "VISION_CONFIG": str(settings)}
+    env = {**os.environ, "VERIFIER_KIT_REWARD_DIR": str(verifier), "VERIFIER_KIT_CONFIG": str(settings)}
     done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120)
     files = {path.name: path.read_text() for path in verifier.iterdir()} if verifier.exists() else {}
     return done, files
@@ -84,6 +84,45 @@ def test_a_submission_running_at_the_deadline_scores_zero(tmp_path, private):
     assert files["reward.txt"] == "0\n" and "deadline" in details["reason"]
 
 
+def test_a_service_still_running_at_the_deadline_scores_zero(tmp_path, private):
+    """A grader that waits on a slow server through a client of its own is in its own code when the deadline comes."""
+    done, files = run_grader(
+        tmp_path,
+        private,
+        """
+        import time
+        with Session() as session:
+            with session.service("sleep 300"):
+                time.sleep(60)
+        outcome.decide(passed=True)
+        """,
+        deadline=18,
+    )
+    assert done.returncode == 1, done.stdout + done.stderr
+    details = json.loads(files["reward-details.json"])
+    assert files["reward.txt"] == "0\n" and "while the submission was running" in details["reason"]
+    assert details["submission_seconds"] > 15
+
+
+def test_time_a_running_service_took_counts_as_the_submissions(tmp_path, private):
+    """With no time left for the next request, a run whose service ran all along ends as a 0, not as a fault."""
+    done, files = run_grader(
+        tmp_path,
+        private,
+        """
+        import time
+        with Session() as session:
+            with session.service("cat", pipe=True) as server:
+                time.sleep(3)
+                server.request(b"hello", timeout=5)
+        outcome.decide(passed=True)
+        """,
+        deadline=17,
+    )
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert files["reward.txt"] == "0\n" and "deadline" in json.loads(files["reward-details.json"])["reason"]
+
+
 def test_a_deadline_reached_in_the_graders_own_code_is_a_fault(tmp_path, private):
     done, files = run_grader(tmp_path, private, "import time\ntime.sleep(30)\n", deadline=1)
     assert done.returncode == 2 and "reward.txt" not in files
@@ -93,13 +132,13 @@ def test_a_deadline_reached_in_the_graders_own_code_is_a_fault(tmp_path, private
 def test_a_broken_boundary_is_a_fault_when_a_session_opens(tmp_path, private):
     script = tmp_path / "grader.py"
     script.write_text(
-        "from vision import Session, grade, outcome\n\n\ndef main():\n    with Session() as run:\n"
+        "from verifier_kit import Session, grade, outcome\n\n\ndef main():\n    with Session() as run:\n"
         "        run('true', timeout=10)\n    outcome.decide(passed=True)\n\n\ngrade(main, scale='binary')\n"
     )
     verifier = tmp_path / "verifier"
     verifier.mkdir()
     os.chmod(verifier, 0o777)
-    env = {**os.environ, "VISION_VERIFIER_DIR": str(verifier), "VISION_CONFIG": str(tmp_path / "none.json")}
+    env = {**os.environ, "VERIFIER_KIT_REWARD_DIR": str(verifier), "VERIFIER_KIT_CONFIG": str(tmp_path / "none.json")}
     done = subprocess.run(
         ["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", sys.executable, str(script)],
         env=env,
@@ -113,7 +152,7 @@ def test_a_broken_boundary_is_a_fault_when_a_session_opens(tmp_path, private):
 def test_a_grader_that_runs_none_of_the_submissions_code_needs_no_boundary(tmp_path, private):
     done, files = run_grader(tmp_path, private, "outcome.check('reads only', True)\noutcome.decide()\n")
     assert done.returncode == 0 and files["reward.txt"] == "1\n"
-    assert "[vision] PASS reads only" in done.stdout and "1 of 1 checks passed" in done.stdout
+    assert "[verifier-kit] PASS reads only" in done.stdout and "1 of 1 checks passed" in done.stdout
     assert not os.path.exists("/run/rewardkit") or os.listdir("/run/rewardkit") == []
 
 
@@ -123,4 +162,7 @@ def test_every_check_is_printed_for_the_log(tmp_path, private):
         private,
         "outcome.check('first', True)\noutcome.check('second', False, 'expected 3\\ngot 4')\noutcome.decide()\n",
     )
-    assert "[vision] PASS first\n[vision] FAIL second: expected 3\n[vision] 1 of 2 checks passed" in done.stdout
+    assert (
+        "[verifier-kit] PASS first\n[verifier-kit] FAIL second: expected 3\n[verifier-kit] 1 of 2 checks passed"
+        in done.stdout
+    )

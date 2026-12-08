@@ -1,7 +1,7 @@
-"""A task's Vision settings.
+"""A task's settings for the kit.
 
-A task declares them in ``task.toml`` under ``[metadata.vision]``. ``vision
-sync`` copies them to ``tests/vision.json``, which is what the grader reads.
+A task declares them in ``task.toml`` under ``[metadata.verifier-kit]``. ``verify sync``
+copies them to ``tests/verifier-kit.json``, which is what the grader reads.
 """
 
 from __future__ import annotations
@@ -15,14 +15,18 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from vision._version import __version__
-from vision.errors import Fault
+from verifier_kit._version import __version__
+from verifier_kit.errors import Fault
 
 __all__ = ["ARTIFACTS_DIR", "CAPTURE_DIR", "Config", "Snapshot", "from_mapping", "from_task", "load"]
 
+NAME = "verifier-kit"
+# The kit was called Vision before 2.0.0; tasks and captures from then are still recognised.
+EARLIER_NAME = "vision"
 ARTIFACTS_DIR = "/logs/artifacts"
-CAPTURE_DIR = f"{ARTIFACTS_DIR}/vision"
-GRADER_CONFIG = "/tests/vision.json"
+CAPTURE_DIR = f"{ARTIFACTS_DIR}/{NAME}"
+EARLIER_CAPTURE_DIR = f"{ARTIFACTS_DIR}/{EARLIER_NAME}"
+GRADER_CONFIG = "/tests/verifier-kit.json"
 
 _PATTERN = re.compile(r"[A-Za-z0-9._/*?\[\]{}!@+,=~^-]+")
 _COMMIT = re.compile(r"[0-9a-f]{7,64}")
@@ -48,7 +52,7 @@ _KEYS = {
 
 
 class ConfigError(Fault, ValueError):
-    """The task's Vision settings are missing or invalid."""
+    """The task's settings for the kit are missing or invalid."""
 
 
 @dataclass(frozen=True)
@@ -86,10 +90,10 @@ class Config:
 
 
 def from_mapping(table: Mapping[str, Any], *, agent_user: str | None = None) -> Config:
-    """Validate a ``[metadata.vision]`` table and fill in its defaults."""
+    """Validate a ``[metadata.verifier-kit]`` table and fill in its defaults."""
     unknown = sorted(set(table) - _KEYS)
     if unknown:
-        raise ConfigError(f"unknown [metadata.vision] keys: {', '.join(unknown)}")
+        raise ConfigError(f"unknown [metadata.verifier-kit] keys: {', '.join(unknown)}")
     values: dict[str, Any] = dict(table)
     values["graded"] = tuple(_patterns(values.get("graded", ()), "graded"))
     values["ignored"] = tuple(_patterns(values.get("ignored", ()), "ignored"))
@@ -160,21 +164,26 @@ def from_task(task: Path) -> Config:
         document = tomllib.loads((Path(task) / "task.toml").read_text())
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"cannot read {Path(task) / 'task.toml'}: {exc}") from exc
-    table = document.get("metadata", {}).get("vision")
+    table = document.get("metadata", {}).get(NAME)
     if not isinstance(table, dict):
-        raise ConfigError(f"{Path(task) / 'task.toml'} has no [metadata.vision] table")
+        if isinstance(document.get("metadata", {}).get(EARLIER_NAME), dict):
+            raise ConfigError(
+                f"{Path(task) / 'task.toml'} has [metadata.{EARLIER_NAME}], the kit's earlier name; "
+                "run `verify update` on the task"
+            )
+        raise ConfigError(f"{Path(task) / 'task.toml'} has no [metadata.verifier-kit] table")
     agent_user = document.get("agent", {}).get("user")
     return from_mapping(table, agent_user=str(agent_user) if agent_user is not None else None)
 
 
 def load(path: str | Path | None = None, *, required: bool = True) -> Config:
-    """Read the settings inside the grader, from ``tests/vision.json``."""
-    source = Path(path or os.environ.get("VISION_CONFIG", GRADER_CONFIG))
+    """Read the settings inside the grader, from ``tests/verifier-kit.json``."""
+    source = Path(path or os.environ.get("VERIFIER_KIT_CONFIG", GRADER_CONFIG))
     try:
         table = json.loads(source.read_text())
     except FileNotFoundError:
         if required:
-            raise ConfigError(f"{source} is missing; run `vision sync` on the task") from None
+            raise ConfigError(f"{source} is missing; run `verify sync` on the task") from None
         return Config()
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read {source}: {exc}") from exc

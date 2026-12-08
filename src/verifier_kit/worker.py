@@ -2,7 +2,7 @@
 
 ``Worker`` suits scripts, small programs and parsers of risky files: every call
 gets a new user and a new working directory, and nothing survives it. Use
-:class:`vision.Session` when several commands must share a prepared folder.
+:class:`verifier_kit.Session` when several commands must share a prepared folder.
 
 ``WorkerError`` means the submission failed (it timed out, could not be copied
 in, or wrote too much) and ends an unhandled run as a 0. ``WorkerSetupError``
@@ -16,9 +16,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from vision._vendor.rewardkit import sandbox
-from vision._vendor.rewardkit.sandbox import WorkerError, WorkerResult, WorkerSetupError
-from vision.session import Limits, _check_boundary_once, _default_private, _launcher
+from verifier_kit import leftovers, outcome
+from verifier_kit._vendor.rewardkit import sandbox
+from verifier_kit._vendor.rewardkit.sandbox import WorkerError, WorkerResult, WorkerSetupError
+from verifier_kit.session import Limits, _check_boundary_once, _default_private, _launcher
 
 __all__ = ["Worker", "WorkerError", "WorkerResult", "WorkerSetupError"]
 
@@ -62,3 +63,15 @@ class Worker(sandbox.Worker):
         _check_boundary_once()
         limited = shlex.join([*_launcher(self.limits, self.env), "/bin/sh", "-c", script])
         return super().run(f"exec {limited}", files=files, stdin=stdin, outputs=outputs, timeout_sec=timeout_sec)
+
+    def _execute(
+        self, script: str, stdin_data: bytes, outputs: Sequence[str], timeout_sec: float, scratch: Path, uid: int
+    ) -> WorkerResult:
+        outcome._began()
+        try:
+            return super()._execute(script, stdin_data, outputs, timeout_sec, scratch, uid)
+        finally:
+            outcome._ended()
+            # The worker's processes are gone unless stopping them failed, which is reported on its own.
+            if not sandbox._live_processes(uid):
+                leftovers.remove(uid)

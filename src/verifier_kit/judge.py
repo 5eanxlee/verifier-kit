@@ -1,6 +1,6 @@
 """Judging with a model.
 
-Vision uses rewardkit's judges as they are and adds one thing: a default prompt,
+The kit uses rewardkit's judges as they are and adds one thing: a default prompt,
 whose verdicts are MET, UNMET and CANNOT_ASSESS. A task that judges with a model
 installs ``harbor-rewardkit`` in its verifier image; no other task needs it.
 
@@ -27,8 +27,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from vision import files as safe
-from vision.errors import Fault
+from verifier_kit import files as safe
+from verifier_kit.errors import Fault
 
 __all__ = ["CANNOT_ASSESS", "MET", "UNMET", "Judgement", "Verdict", "ask", "default_prompt"]
 
@@ -86,7 +86,7 @@ def default_prompt() -> str:
     ``{request}`` marks where the request goes and ``{criteria}`` where the
     criteria and the form of the reply go.
     """
-    return resources.files("vision.templates").joinpath("judge-prompt.md").read_text()
+    return resources.files("verifier_kit.templates").joinpath("judge-prompt.md").read_text()
 
 
 def _copies(paths: Sequence[str | os.PathLike[str]], into: Path) -> tuple[str, ...]:
@@ -181,7 +181,7 @@ def ask(
     ]
     if not asked:
         raise ValueError("give at least one criterion")
-    with tempfile.TemporaryDirectory(prefix="vision-judge-") as shown:
+    with tempfile.TemporaryDirectory(prefix="verifier-kit-judge-") as shown:
         settings = LLMJudge(
             model=model,
             files=_copies(files, Path(shown)),

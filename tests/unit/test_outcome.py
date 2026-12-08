@@ -3,12 +3,12 @@ import time
 
 import pytest
 
-from vision import Fail, Fault, outcome
+from verifier_kit import Fail, Fault, outcome
 
 
 @pytest.fixture
 def graded(tmp_path, monkeypatch):
-    monkeypatch.setenv("VISION_VERIFIER_DIR", str(tmp_path))
+    monkeypatch.setenv("VERIFIER_KIT_REWARD_DIR", str(tmp_path))
 
     def run(main, **options):
         options.setdefault("scale", "binary")
@@ -178,7 +178,7 @@ def test_fail_and_fault_are_what_they_say():
 
 
 def test_blame_leaves_a_failed_boundary_a_fault(graded):
-    from vision.worker import WorkerSetupError
+    from verifier_kit.worker import WorkerSetupError
 
     def main():
         with outcome.blame("the parser crashed on the submission's output"):
@@ -186,3 +186,23 @@ def test_blame_leaves_a_failed_boundary_a_fault(graded):
 
     code, written = graded(main)
     assert code == 2 and "reward.txt" not in written
+
+
+def test_time_the_submission_runs_is_counted_once_and_while_it_runs(graded):
+    """A command beside a running service is not counted twice, and a service counts before it stops."""
+    seen = {}
+
+    def main():
+        outcome._began()  # a service starts
+        time.sleep(0.2)
+        outcome._began()  # a command runs beside it
+        time.sleep(0.2)
+        outcome._ended()
+        seen["live"] = outcome._submission_seconds()
+        outcome._ended()
+        time.sleep(0.2)
+        outcome.decide(passed=True)
+
+    code, files = graded(main)
+    counted = json.loads(files["reward-details.json"])["submission_seconds"]
+    assert code == 0 and 0.35 <= seen["live"] < 0.6 and abs(counted - seen["live"]) < 0.05

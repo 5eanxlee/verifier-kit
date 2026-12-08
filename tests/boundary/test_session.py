@@ -7,9 +7,9 @@ import time
 
 import pytest
 
-from vision import BoundaryError, Limits, Session, Worker, measure, outcome, selfcheck
-from vision._vendor.rewardkit.sandbox import _live_processes
-from vision.session import DeadlineReached
+from verifier_kit import BoundaryError, Limits, Session, Worker, leftovers, measure, outcome, selfcheck
+from verifier_kit._vendor.rewardkit.sandbox import _live_processes
+from verifier_kit.session import DeadlineReached
 
 
 @pytest.fixture
@@ -183,7 +183,7 @@ def test_the_self_check_passes_here_and_reports(private):
 
 
 def test_the_self_check_fails_when_a_private_path_is_open(tmp_path, monkeypatch):
-    from vision._vendor.rewardkit import sandbox
+    from verifier_kit._vendor.rewardkit import sandbox
 
     open_folder = tmp_path / "open"
     open_folder.mkdir()
@@ -219,7 +219,7 @@ def test_the_worker_keeps_the_tasks_private_paths_and_limits(tmp_path, settings)
 
 
 def test_a_tree_nested_too_deep_is_the_submissions_failure(tree, private):
-    from vision import Fail
+    from verifier_kit import Fail
 
     with Session(tree, private_paths=[private]) as run:
         assert run("mkdir -p " + "/".join(["d"] * 1100) + " && mkdir -p $HOME/" + "/".join(["h"] * 1100), timeout=60).ok
@@ -231,7 +231,7 @@ def test_a_tree_nested_too_deep_is_the_submissions_failure(tree, private):
 def test_a_limit_above_the_containers_own_is_the_graders_mistake(tree, private):
     import resource
 
-    from vision import Fault
+    from verifier_kit import Fault
 
     ceiling = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
     if ceiling == resource.RLIM_INFINITY:
@@ -241,7 +241,7 @@ def test_a_limit_above_the_containers_own_is_the_graders_mistake(tree, private):
 
 
 def test_time_the_grader_used_up_is_not_the_submissions_failure(tree, private, monkeypatch):
-    from vision import Fault
+    from verifier_kit import Fault
 
     monkeypatch.setattr(outcome, "remaining", lambda: 0.0)
     with Session(tree, private_paths=[private]) as run:
@@ -252,3 +252,63 @@ def test_time_the_grader_used_up_is_not_the_submissions_failure(tree, private, m
         monkeypatch.setattr(outcome._run, "submission_seconds", 80.0)
         with pytest.raises(DeadlineReached):
             run("true", timeout=5)
+
+
+LEAVE = (
+    "echo mark > /tmp/mark && echo mark > /dev/shm/mark && echo mark > /tmp/open/mark"
+    " && mkdir -p /var/tmp/deep/" + "/".join(["d"] * 1100) + " && echo kept > kept.txt"
+    " && python3 -c 'import ctypes; print(ctypes.CDLL(None).shmget(0, 4096, 0o1666))'"
+)
+MARKS = ("/tmp/mark", "/dev/shm/mark", "/tmp/open/mark", "/var/tmp/deep")
+
+
+@pytest.fixture
+def shared(private):
+    """A tree directly in a shared folder, and a folder of root's there that every user may write to."""
+    import shutil
+    import tempfile
+
+    tree = tempfile.mkdtemp(dir="/tmp")
+    os.chmod(tree, 0o755)
+    os.makedirs("/tmp/open", exist_ok=True)
+    os.chmod("/tmp/open", 0o1777)
+    with open("/tmp/open/roots", "w") as own:
+        own.write("root's own\n")
+    yield tree
+    for path in (tree, "/tmp/open", *MARKS):
+        shutil.rmtree(path, ignore_errors=True)
+        if os.path.lexists(path):
+            os.unlink(path)
+
+
+def test_nothing_a_session_left_in_shared_folders_reaches_the_next(shared, private):
+    with Session(shared, private_paths=[private]) as run:
+        left = run(LEAVE, timeout=60)
+        assert left.ok, left.stderr
+        uid, segment = run.uid, int(left.stdout)
+        assert ("shm", segment) in leftovers._objects(uid)
+    assert [path for path in MARKS if os.path.lexists(path)] == []
+    assert leftovers._objects(uid) == []
+    # The tree is the session's product, and what root keeps in a shared folder is root's.
+    assert open(os.path.join(shared, "kept.txt")).read() == "kept\n" and os.path.exists("/tmp/open/roots")
+    with Session(shared, private_paths=[private]) as run:
+        assert run("cat /tmp/mark /dev/shm/mark /tmp/open/mark", timeout=10).stdout == b""
+
+
+def test_without_the_cleanup_those_marks_reach_the_next_session(shared, private, monkeypatch):
+    removed = leftovers.remove
+    monkeypatch.setattr(leftovers, "remove", lambda uid, keep=(): None)
+    with Session(shared, private_paths=[private]) as run:
+        assert run(LEAVE, timeout=60).ok
+        uid = run.uid
+    with Session(shared, private_paths=[private]) as run:
+        assert run("cat /tmp/mark /dev/shm/mark /tmp/open/mark", timeout=10).stdout == b"mark\n" * 3
+    assert leftovers._objects(uid) != []
+    monkeypatch.setattr(leftovers, "remove", removed)
+    removed(uid)
+    assert leftovers._objects(uid) == [] and [path for path in MARKS if os.path.lexists(path)] == []
+
+
+def test_a_worker_leaves_nothing_in_shared_folders_either(private):
+    Worker(private_paths=(private,)).run("echo mark > /tmp/worker-mark; echo mark > /dev/shm/worker-mark")
+    assert not os.path.lexists("/tmp/worker-mark") and not os.path.lexists("/dev/shm/worker-mark")

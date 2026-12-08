@@ -1,6 +1,6 @@
 """Grades the task. Replace the body of main() with the task's own checks."""
 
-from vision import Session, grade, intake, outcome
+from verifier_kit import Session, grade, intake, outcome
 
 
 def main() -> None:

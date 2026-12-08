@@ -1,7 +1,7 @@
 """Tests that need root in a disposable Linux container.
 
 They create users, kill processes by user and change file ownership, so they
-are skipped unless VISION_TEST_CONTAINER=1 says the container may be used up.
+are skipped unless VERIFIER_KIT_TEST_CONTAINER=1 says the container may be used up.
 Run them with tools/test.sh.
 """
 
@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-IN_CONTAINER = sys.platform == "linux" and os.geteuid() == 0 and os.environ.get("VISION_TEST_CONTAINER") == "1"
+IN_CONTAINER = sys.platform == "linux" and os.geteuid() == 0 and os.environ.get("VERIFIER_KIT_TEST_CONTAINER") == "1"
 
 
 def pytest_collection_modifyitems(config, items):
@@ -49,12 +49,12 @@ def settings(tmp_path, monkeypatch, private):
 
     def write(**values):
         values.setdefault("private_paths", [str(private)])
-        path = tmp_path / "vision.json"
+        path = tmp_path / "verifier-kit.json"
         path.write_text(json.dumps(values))
-        monkeypatch.setenv("VISION_CONFIG", str(path))
+        monkeypatch.setenv("VERIFIER_KIT_CONFIG", str(path))
         return path
 
-    monkeypatch.setenv("VISION_VERIFIER_DIR", str(tmp_path / "verifier"))
+    monkeypatch.setenv("VERIFIER_KIT_REWARD_DIR", str(tmp_path / "verifier"))
     write()
     return write
 

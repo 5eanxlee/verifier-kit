@@ -4,9 +4,9 @@ import hashlib
 import re
 from pathlib import Path
 
-import vision
+import verifier_kit
 
-VENDOR = Path(vision.__file__).parent / "_vendor" / "rewardkit"
+VENDOR = Path(verifier_kit.__file__).parent / "_vendor" / "rewardkit"
 
 
 def test_vendored_files_match_their_recorded_hashes():

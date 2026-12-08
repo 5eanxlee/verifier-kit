@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from vision import Fail, files
+from verifier_kit import Fail, files
 
 
 @pytest.fixture

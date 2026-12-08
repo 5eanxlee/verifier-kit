@@ -11,7 +11,7 @@ confirmed dead before the session closes.
             outcome.fail("the build failed")
         tests = run("go test -json ./...", timeout=1800)
 
-For one command on a few files that can be copied in, :class:`vision.Worker`
+For one command on a few files that can be copied in, :class:`verifier_kit.Worker`
 is simpler.
 """
 
@@ -32,9 +32,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from vision import files, outcome
-from vision._vendor.rewardkit import sandbox
-from vision.errors import BoundaryError, Fail, Fault
+from verifier_kit import files, leftovers, outcome
+from verifier_kit._vendor.rewardkit import sandbox
+from verifier_kit.errors import BoundaryError, Fail, Fault
 
 __all__ = ["DeadlineReached", "Limits", "Result", "Session"]
 
@@ -63,7 +63,7 @@ argv = sys.argv[2:]
 try:
     os.execvp(argv[0], argv)
 except OSError as exc:
-    sys.stderr.write(f"vision: cannot run {argv[0]}: {exc.strerror}\\n")
+    sys.stderr.write(f"verify: cannot run {argv[0]}: {exc.strerror}\\n")
     sys.exit(127 if isinstance(exc, FileNotFoundError) else 126)
 """
 
@@ -154,8 +154,11 @@ class Session:
     runs.
 
     Open it with ``with``. Closing kills everything the user started and
-    confirms it is gone; if that cannot be done the session raises
-    :class:`vision.BoundaryError` and the run ends without a reward.
+    confirms it is gone, then removes what the user still owns in the shared
+    temporary folders and its System V IPC objects, so that nothing passes from
+    one session to the next. The tree is kept. If any of this cannot be done
+    the session raises :class:`verifier_kit.BoundaryError` and the run ends without a
+    reward.
     """
 
     def __init__(
@@ -230,7 +233,11 @@ class Session:
         self._services.clear()
         try:
             dead = _kill_cohort(self.uid)
-            stack.close()
+            try:
+                if dead:
+                    leftovers.remove(self.uid, keep=() if self.tree is None else (self.tree,))
+            finally:
+                stack.close()
         except sandbox.WorkerSetupError as exc:
             raise BoundaryError(str(exc)) from exc
         if not dead:
@@ -281,22 +288,27 @@ class Session:
             else:
                 source = scope.enter_context(open(os.open(stdin, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb"))
             started = time.monotonic()
-            process, ready = self._spawn(command, env=env, cwd=cwd, stdin=source, stdout=out, stderr=err, scope=scope)
-            status, usage = _wait(process.pid, limit)
-            timed_out = status is None
+            outcome._began()
             try:
-                if self._services:
-                    _signal_group(process.pid)
-                elif not _kill_cohort(self.uid):
-                    raise BoundaryError("the command's processes could not be stopped; discard the container")
-                if timed_out:
-                    status, usage = _wait(process.pid, _REAP_SECONDS)
-                    if status is None:
-                        raise BoundaryError("a stopped command could not be reaped; discard the container")
+                process, ready = self._spawn(
+                    command, env=env, cwd=cwd, stdin=source, stdout=out, stderr=err, scope=scope
+                )
+                status, usage = _wait(process.pid, limit)
+                timed_out = status is None
+                try:
+                    if self._services:
+                        _signal_group(process.pid)
+                    elif not _kill_cohort(self.uid):
+                        raise BoundaryError("the command's processes could not be stopped; discard the container")
+                    if timed_out:
+                        status, usage = _wait(process.pid, _REAP_SECONDS)
+                        if status is None:
+                            raise BoundaryError("a stopped command could not be reaped; discard the container")
+                finally:
+                    process.returncode = os.waitstatus_to_exitcode(status) if status is not None else -signal.SIGKILL
             finally:
-                process.returncode = os.waitstatus_to_exitcode(status) if status is not None else -signal.SIGKILL
+                outcome._ended()
             elapsed = time.monotonic() - started
-            outcome._charge(elapsed)
             errors, _ = _contents(err, self.limits.output_bytes)
             _check_started(ready, errors)
             if timed_out and limit < timeout:
@@ -314,8 +326,8 @@ class Session:
             )
 
     def service(self, command: str | Sequence[str], **options: Any) -> Any:
-        """Start a long-running program in this session; see :class:`vision.Service`."""
-        from vision.service import Service
+        """Start a long-running program in this session; see :class:`verifier_kit.Service`."""
+        from verifier_kit.service import Service
 
         return Service(self, command, **options)
 
@@ -331,8 +343,8 @@ class Session:
             "HOME": str(self.home),
             "TMPDIR": str(self.home),
             "LANG": "C.UTF-8",
-            "USER": "vision",
-            "LOGNAME": "vision",
+            "USER": "verifier-kit",
+            "LOGNAME": "verifier-kit",
             **self._env,
             **(extra or {}),
         }
@@ -391,18 +403,18 @@ class Session:
 def _out_of_time() -> Exception:
     """What ends a run whose deadline has no time left for the submission's next step.
 
-    The deadline covers the whole run. When the submission's own commands used
-    most of the time that has passed, the run ends as its failure; when the
-    grader's work did, it is a fault.
+    The deadline covers the whole run. When the submission's own commands and
+    services ran for most of the time that has passed, the run ends as its
+    failure; when the grader's work used it, it is a fault.
     """
     elapsed = max(0.0, time.time() - outcome._run.started)
-    if outcome._run.submission_seconds * 2 >= elapsed:
+    if outcome._submission_seconds() * 2 >= elapsed:
         return DeadlineReached("the grading deadline was reached before the submission finished")
     return Fault("the grading deadline was used up by the grader's own work before the submission could run")
 
 
 def _default_private() -> tuple[str, ...]:
-    from vision import config
+    from verifier_kit import config
 
     return config.load(required=False).private_paths
 
@@ -488,7 +500,7 @@ def _check_boundary_once() -> None:
     if _checked or not outcome._run.selfcheck:
         return
     _checked = True
-    from vision import selfcheck
+    from verifier_kit import selfcheck
 
     selfcheck.run()
 

@@ -25,10 +25,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from vision import files as safe
-from vision import outcome
-from vision.config import CAPTURE_DIR, Config, load
-from vision.errors import Fail, Fault
+from verifier_kit import files as safe
+from verifier_kit import outcome
+from verifier_kit.config import CAPTURE_DIR, EARLIER_CAPTURE_DIR, Config, load
+from verifier_kit.errors import Fail, Fault
 
 __all__ = ["Delivered", "apply", "apply_patch", "files", "restore", "snapshot"]
 
@@ -52,11 +52,18 @@ _GIT_ENV = {
 }
 
 
+def _capture() -> str:
+    """The capture folder. A trial collected under the kit's earlier name keeps its capture where that put it."""
+    if safe.status(CAPTURE_DIR, "capture.json") is None and safe.status(EARLIER_CAPTURE_DIR, "capture.json"):
+        return EARLIER_CAPTURE_DIR
+    return CAPTURE_DIR
+
+
 def _record(config: Config, kind: str) -> dict[str, Any]:
     """The collect step's record, checked. A refusal ends the run as a 0."""
     if config.intake != kind:
         raise Fault(f"the task's intake is {config.intake!r}, not {kind!r}")
-    raw = safe.read(CAPTURE_DIR, "capture.json", max_bytes=2**20)
+    raw = safe.read(_capture(), "capture.json", max_bytes=2**20)
     if raw is None:
         raise Fault(
             f"the collect step left no record in {CAPTURE_DIR}, so the agent's work was not captured; "
@@ -109,22 +116,47 @@ def _signatures(tree: Path, paths: list[str]) -> dict[str, tuple[int, ...] | Non
     return found
 
 
+def _gitignored(config: Config) -> list[str]:
+    """The new files on the graded paths that the repository's ``.gitignore`` files kept out of the change."""
+    listed = safe.read(_capture(), "gitignored.list", max_bytes=2**20)
+    if not listed:
+        return []
+    # A list cut off at the collect step's limit ends in the middle of a name.
+    names = _listed(listed if listed.endswith(b"\0") else listed[: listed.rfind(b"\0") + 1])
+    return [name for name in names if safe.graded(name, config.graded, config.ignored)]
+
+
+def _links_out(tree: Path, paths: set[str]) -> set[str]:
+    """The paths that are links to somewhere outside the tree, however many links lead there."""
+    base = os.path.realpath(tree)
+    found = set()
+    for path in paths:
+        full = os.path.join(base, path.rstrip("/"))
+        if os.path.islink(full):
+            target = os.path.realpath(full)
+            if target != base and not target.startswith(base + os.sep):
+                found.add(path)
+    return found
+
+
 def apply(*, tree: str | os.PathLike[str] | None = None) -> Path:
     """Apply the captured change to the clean copy and return its folder.
 
     ``tree`` defaults to the task's ``root`` and must be a Git checkout of the
     baseline with nothing changed. The change is applied by a throwaway user,
-    then every path outside the graded ones is put back as it was. Files of the
-    grader's copy that Git ignores, such as installed dependencies or a build
-    folder, stay as they are. A change that does not apply, or that reaches
-    such a file outside the graded paths, ends the run as a 0.
+    then every path outside the graded ones is put back as it was, and so is a
+    graded path that the change turned into a link to somewhere outside the
+    tree. Files of the grader's copy that Git ignores, such as installed
+    dependencies or a build folder, stay as they are. A change that does not
+    apply, or that reaches such a file outside the graded paths, ends the run
+    as a 0.
     """
-    from vision.session import Session
+    from verifier_kit.session import Session
 
     config = load()
     record = _record(config, "patch")
     target = Path(tree or config.root)
-    patch = safe.read(CAPTURE_DIR, "patch.diff", max_bytes=config.max_bytes)
+    patch = safe.read(_capture(), "patch.diff", max_bytes=config.max_bytes)
     if patch is None:
         raise Fault("the capture has a record but no patch")
     digest = record.get("sha256") or ""
@@ -173,9 +205,11 @@ def apply(*, tree: str | os.PathLike[str] | None = None) -> Path:
         )
     untracked = set(_listed(_git(target, "ls-files", "-z", "--others"))) - own.keys()
     changed = set(_listed(_git(target, "ls-files", "-z", "--modified", "--deleted")))
-    dropped = sorted(path for path in untracked | changed if not is_graded(path))
+    # A link out of the tree would hand root's own reading of a graded path to a file of the grader's.
+    links = _links_out(target, {path for path in untracked | changed | touched if is_graded(path)})
+    dropped = sorted(path for path in untracked | changed | links if path in links or not is_graded(path))
     for path in dropped:
-        if path in untracked:
+        if path not in changed or path in links:
             safe.remove(target, path.rstrip("/"))
     restore_tracked = [path for path in dropped if path in changed]
     if restore_tracked:
@@ -190,15 +224,20 @@ def apply(*, tree: str | os.PathLike[str] | None = None) -> Path:
     if still:
         raise Fault(f"paths outside the graded ones could not be put back: {still[:5]}")
 
-    kept = sorted(path for path in untracked | changed | touched if is_graded(path))
+    kept = sorted(path for path in untracked | changed | touched if is_graded(path) and path not in links)
+    gitignored = _gitignored(config)
     outcome.note(
         intake={
             "kind": "patch",
             "bytes": len(patch),
             "stopped": record.get("stopped"),
             "graded_paths_changed": len(kept),
-            "ignored_paths": dropped[:_LISTED],
+            "ignored_paths": [f"{path} (a link out of the tree)" if path in links else path for path in dropped][
+                :_LISTED
+            ],
             "ignored_path_count": len(dropped),
+            "gitignored_paths": [name[:300] for name in gitignored[:_LISTED]],
+            "gitignored_path_count": len(gitignored),
         }
     )
     return target
@@ -215,7 +254,7 @@ def apply_patch(patch: str | os.PathLike[str], *, tree: str | os.PathLike[str] |
     may have left settings in it, and Git would act on them as root.
     """
     target = Path(tree or load().root)
-    with tempfile.TemporaryDirectory(prefix="vision-git-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="verifier-kit-git-") as scratch:
         _git(Path(scratch), "init", "-q", ".")
         _git(
             target,
@@ -340,7 +379,7 @@ def files() -> Delivered:
     are not graded, and links or special files that could not be unpacked
     safely, are left out and listed in the details.
     """
-    from vision.session import Session
+    from verifier_kit.session import Session
 
     config = load()
     kind = config.intake
@@ -354,8 +393,8 @@ def files() -> Delivered:
         safe.remove(parent, base)
     except OSError as exc:
         raise Fault(f"cannot clear {root} before unpacking: {exc}") from exc
-    archive = Path(CAPTURE_DIR, "files.tar")
-    info = safe.status(CAPTURE_DIR, "files.tar")
+    archive = Path(_capture(), "files.tar")
+    info = safe.status(_capture(), "files.tar")
     expected = int(record.get("bytes") or 0)
     if info is None:
         if expected:
@@ -368,7 +407,7 @@ def files() -> Delivered:
     if info.st_size != expected or (digest and _sha256(archive) != digest):
         raise Fault("the captured archive does not match its record")
 
-    staging = root if kind == "files" else parent / f".vision-intake-{os.urandom(6).hex()}"
+    staging = root if kind == "files" else parent / f".verifier-kit-intake-{os.urandom(6).hex()}"
     spec = {
         "kind": kind,
         "base": base,
@@ -383,10 +422,16 @@ def files() -> Delivered:
         staging.mkdir(mode=0o700)
         with Session() as session:
             os.chown(staging, session.uid, session.uid)
-            unpacked = session.run(
-                [sys.executable, "-I", "-S", "-c", _UNPACK, json.dumps(spec)], stdin=archive, timeout=3600, cwd=staging
-            )
-        safe.chown_tree(staging, 0, 0)
+            try:
+                unpacked = session.run(
+                    [sys.executable, "-I", "-S", "-c", _UNPACK, json.dumps(spec)],
+                    stdin=archive,
+                    timeout=3600,
+                    cwd=staging,
+                )
+            finally:
+                # Taken back before the session closes, which removes what its user still owns in shared folders.
+                safe.chown_tree(staging, 0, 0)
         os.chmod(staging, 0o755)
         try:
             said = json.loads(unpacked.stdout.splitlines()[-1]) if unpacked.stdout.strip() else {}

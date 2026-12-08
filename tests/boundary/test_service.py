@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from vision import Session, ready
-from vision._vendor.rewardkit.sandbox import _live_processes
-from vision.service import NotReady, ServiceError, ServiceTimeout, http
+from verifier_kit import Session, ready
+from verifier_kit._vendor.rewardkit.sandbox import _live_processes
+from verifier_kit.service import NotReady, ServiceError, ServiceTimeout, http
 
 ECHO = "import sys\nfor line in sys.stdin:\n    print(line.strip().upper(), flush=True)\n"
 
@@ -99,8 +99,8 @@ def test_commands_can_run_beside_a_service(tree, private):
 
 
 def test_a_reply_sent_a_byte_at_a_time_runs_out_of_time(tree, private):
-    from vision import ServiceTimeout
-    from vision.service import http
+    from verifier_kit import ServiceTimeout
+    from verifier_kit.service import http
 
     dribble = (
         "import socket, time\n"

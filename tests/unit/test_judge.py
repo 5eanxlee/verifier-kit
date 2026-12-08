@@ -7,8 +7,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vision import judge
-from vision.errors import Fault
+from verifier_kit import judge
+from verifier_kit.errors import Fault
 
 
 def test_links_in_the_submission_are_never_read_through(tmp_path):

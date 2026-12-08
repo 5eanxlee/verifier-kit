@@ -15,7 +15,7 @@ from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
-from vision.errors import Fail
+from verifier_kit.errors import Fail
 
 __all__ = [
     "chown_tree",
@@ -86,7 +86,7 @@ def read(root: str | os.PathLike[str], relative: str, *, max_bytes: int = DEFAUL
     """The bytes of a regular file below root, or None when there is none.
 
     A link, a special file or a path through a link reads as absent. A file
-    over ``max_bytes`` raises :class:`vision.Fail`.
+    over ``max_bytes`` raises :class:`verifier_kit.Fail`.
     """
     *parents, name = _parts(relative)
     try:
@@ -120,7 +120,7 @@ def regular_files(
     """Every regular file below root as ``(relative path, lstat)``; links are skipped.
 
     More than ``max_files`` files, or nesting deeper than ``max_depth``, raises
-    :class:`vision.Fail`.
+    :class:`verifier_kit.Fail`.
     """
     base = os.fspath(root)
     count = 0

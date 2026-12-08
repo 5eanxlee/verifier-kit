@@ -1,26 +1,27 @@
 # Concepts
 
-- [Where Vision sits](#where-vision-sits)
+- [Where the kit sits](#where-the-kit-sits)
 - [A trial, step by step](#a-trial-step-by-step)
 - [The boundary](#the-boundary)
 - [Three outcomes](#three-outcomes)
 - [Taking in the agent's work](#taking-in-the-agents-work)
 - [Judging outside](#judging-outside)
+- [The grader's own programs](#the-graders-own-programs)
 - [What stays in the task](#what-stays-in-the-task)
 - [Limits](#limits)
 
-## Where Vision sits
+## Where the kit sits
 
 ```
-Harbor   runs the trial: containers, the agent, copying declared files to the verifier, reading the reward
-Vision   the parts of grading that are the same for every task
-Task     its inputs, how to drive its program, what counts as correct
+Harbor         runs the trial: containers, the agent, copying declared files to the verifier, reading the reward
+verifier-kit   the parts of grading that are the same for every task
+Task           its inputs, how to drive its program, what counts as correct
 ```
 
-One test decides what belongs in Vision: would tasks about different programs, in different languages, use it
+One test decides what belongs in the kit: would tasks about different programs, in different languages, use it
 unchanged?
 
-| In Vision | In the task |
+| In the kit | In the task |
 |---|---|
 | Run a command as a throwaway user, under limits, and kill everything it started | The command: `go test`, `cargo build`, `npm start` |
 | Capture the agent's work and apply it to a clean copy | Which paths are graded |
@@ -30,19 +31,19 @@ unchanged?
 
 Anything tied to one language, tool, protocol or file format stays out: parsers of one test runner's output, scans of
 one language's source, protocol clients, instruction counters, browsers, simulators. A task keeps that code, or a
-family of sibling tasks shares it among themselves on top of Vision.
+family of sibling tasks shares it among themselves on top of the kit.
 
 ## A trial, step by step
 
-Vision assumes Harbor's separate verifier: the grader runs in its own container and receives only what the task
+The kit assumes Harbor's separate verifier: the grader runs in its own container and receives only what the task
 declares.
 
-1. **The agent works** in its container. Nothing of Vision is there.
+1. **The agent works** in its container. Nothing of the kit is there.
 2. **The collect step runs** in the agent's container once the agent has finished. It freezes the agent's processes,
-   captures the work and writes a record, `capture.json`, into `/logs/artifacts/vision/`. Vision generates this step
-   from the task's settings.
+   captures the work and writes a record, `capture.json`, into `/logs/artifacts/verifier-kit/`. The kit generates this
+   step from the task's settings.
 3. **Harbor copies the declared artifacts** to the verifier container and stops the agent's container.
-4. **The grader runs** as root in the verifier container. `vision.grade` verifies the boundary, calls the task's
+4. **The grader runs** as root in the verifier container. `verifier_kit.grade` verifies the boundary, calls the task's
    grader function, and only when that function has returned and every session is closed does it write the outcome.
 
 ## The boundary
@@ -67,6 +68,11 @@ a helper running as the same user, where the kernel signals all of them at once,
 process table that none is left. A process that detached itself, changed its session or hid behind a chain of exited
 parents is killed like any other.
 
+A session's user is new, and so is its home folder, but two places are shared by every user of the container: the
+temporary folders (`/tmp`, `/var/tmp`, `/dev/shm`, `/dev/mqueue` and `/run/lock`) and System V IPC objects, which
+outlive the processes that made them. When a session closes, whatever its user still owns there is removed, so that
+a mark left by one run of the submission cannot reach the next. The session's tree is the one thing kept.
+
 If the boundary cannot be set up, verified or cleaned up, the run ends without a reward. It is never scored as a 0,
 because the failure says nothing about the agent's work.
 
@@ -85,11 +91,11 @@ A grading run ends in exactly one of three ways.
 | Outcome | When | What is written |
 |---|---|---|
 | A score | The grader finished and decided | `reward.txt` and `reward.json`: 0 or 1, or a number between for a continuous task |
-| A 0 with its reason | The agent caused the run to end early: its change does not apply, its build fails, its program hangs, its capture was refused | The same files with 0, and the reason in `reward-details.json` |
+| A 0 with its reason | The agent caused the run to end early: its change does not apply, its build fails, its program hangs or is still running at the deadline, its capture was refused | The same files with 0, and the reason in `reward-details.json` |
 | No reward | The grader could not finish: the boundary failed, the capture never arrived, the grader's own code raised | No reward file. Harbor records the trial as an error |
 
 The difference between the second and third rows matters for training: an agent's failure is a signal, a grader's
-failure is noise. Vision keeps them apart by construction. Every error it raises because of something the submission
+failure is noise. The kit keeps them apart by construction. Every error it raises because of something the submission
 did derives from `Fail`; every error about the grader or the boundary derives from `Fault`. An unhandled one ends the
 run the right way, and any other exception counts as the grader's fault.
 
@@ -97,20 +103,28 @@ A grader's own code can blur the line in one place: when it parses what the subm
 is the submission's doing, but a `json.loads` that raises looks like a grader bug. Wrap such code in
 `outcome.blame("the report is not valid JSON")`.
 
+The deadline follows the same line. While a command or a service of the submission is running, a deadline that
+arrives ends the run as a 0, even when the grader's own code is what is waiting, for example on a reply from the
+submission's server through a client of its own. A deadline that arrives with nothing of the submission running is
+the grader's, and a fault.
+
 `outcome` is the only code that writes the reward, and it writes nothing until the grader function has returned and
 every session is closed and confirmed empty. A decision made while a session is still open therefore cannot be
 overtaken by a process the submission left behind.
 
 ## Taking in the agent's work
 
-The task declares what is graded; Vision captures and delivers it.
+The task declares what is graded; the kit captures and delivers it.
 
 **A change to a repository** (`intake = "patch"`). The collect step computes the difference between the baseline
 commit and the agent's working tree, for the graded paths only. It does so in a fresh repository that borrows the
 agent's objects, so no setting the agent left in its own repository takes effect, and as the agent's user, so nothing
 the agent planted runs with more rights than the agent had. In the verifier, `intake.apply()` applies the change to a
 clean checkout as a throwaway user, then puts back every path outside the graded ones. Files of that checkout that
-Git ignores, such as installed dependencies, are the grader's own and stay untouched.
+Git ignores, such as installed dependencies, are the grader's own and stay untouched. A graded path that the change
+turned into a link to somewhere outside the tree is put back as well, as files intake leaves such a link out: root's
+own reading of a graded path must never land on a file of the grader's. A new file that the repository's `.gitignore`
+covers is not part of a change, as it would not be part of a commit, and is listed in the details.
 
 **Delivered files** (`intake = "files"`, or `"file"` for a single file). The collect step packs the graded paths
 under `root` into one archive and refuses a delivery over the task's size limit. Leftovers beside the graded paths,
@@ -118,7 +132,7 @@ such as scratch files or installed dependencies, are not packed and do not count
 removes whatever the image held at `root`, unpacks the archive there as a throwaway user and keeps exactly the entries
 on the graded paths. Links that point outside and special files are left out, never followed.
 
-**A snapshot from a side service.** A `[[metadata.vision.snapshot]]` entry names a command for Harbor to run in the
+**A snapshot from a side service.** A `[[metadata.verifier-kit.snapshot]]` entry names a command for Harbor to run in the
 side service's own container after the agent's container has stopped, and the file it writes. The agent cannot reach
 that container's files.
 
@@ -157,8 +171,15 @@ The same holds for measurements. A duration or a counter that the submission rep
 A project's own test suite, reused as it is, is the one case that cannot be moved outside: its checks are compiled or
 loaded together with the code they test. Treat such a suite as a guard only. It may take the reward away when the
 agent broke something that used to work; it should never be what grants the reward. Read its results from the test
-framework's ordinary report and use `outcome.expect` so that a test that did not run counts as failed. Vision provides
+framework's ordinary report and use `outcome.expect` so that a test that did not run counts as failed. The kit provides
 no channel for verdicts announced from inside the agent's process.
+
+## The grader's own programs
+
+Some programs a grader needs refuse to run as root; a database server is the usual one. `run_as` runs such a command
+as the account the image made for it, with the private paths closed first and none of the grader's environment
+handed on. It is for the grader's own, trusted programs only: the boundary above is what holds the submission, and
+`run_as` is not part of it.
 
 ## What stays in the task
 
@@ -170,7 +191,7 @@ no channel for verdicts announced from inside the agent's process.
 
 ## Limits
 
-- **Memory and disk in total.** Vision limits processes, file size and time. It does not cap a session's total memory
+- **Memory and disk in total.** The kit limits processes, file size and time. It does not cap a session's total memory
   or disk use; the verifier container's own limits apply. `address_space_bytes` caps virtual memory per process and
   does not suit runtimes that reserve large address ranges.
 - **Root agents.** The stop-first guarantee needs an agent that runs as its own user. With a root agent, a process it
@@ -186,7 +207,13 @@ no channel for verdicts announced from inside the agent's process.
   12 MiB below which peak memory cannot read.
 - **Repositories inside a repository.** A change is captured with Git, which leaves out a folder that is a
   repository of its own.
-- **The verifier's own image.** Vision cannot protect secrets that a task leaves readable outside the private paths.
+- **Files Git ignores.** A change is captured as Git sees it, so a new file under a pattern of the repository's
+  `.gitignore` is left out and only listed. Build output stays out of the patch that way; a source file placed in an
+  ignored folder stays out too.
+- **Shared folders.** A session's leftovers are removed from the shared temporary folders named above and from
+  System V IPC. A place that an image opens to every user elsewhere is not known to the kit, and a file of root's
+  that every user may write to keeps what a session wrote into it.
+- **The verifier's own image.** The kit cannot protect secrets that a task leaves readable outside the private paths.
   Keep hidden material under `/tests`, or add its folder to `private_paths`.
 - **One machine's clock.** Time measured in a busy container varies between runs. Compare with a baseline taken in the
   same run, and leave margins.

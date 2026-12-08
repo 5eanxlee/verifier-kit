@@ -1,7 +1,7 @@
 """Ways to tell that a service is ready.
 
 Each function returns a callable for the ``ready`` argument of
-:meth:`vision.Session.service`. Any callable that takes the service and returns
+:meth:`verifier_kit.Session.service`. Any callable that takes the service and returns
 a bool works as well.
 """
 
@@ -13,7 +13,7 @@ from collections.abc import Callable, Container
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from vision.service import Service
+    from verifier_kit.service import Service
 
 __all__ = ["output", "path", "port", "url"]
 
@@ -37,7 +37,7 @@ def url(address: str, statuses: Container[int] = range(200, 400)) -> Ready:
     """Ready once a GET of the address answers with one of the statuses."""
 
     def check(service: Service) -> bool:
-        from vision.service import ServiceError, http
+        from verifier_kit.service import ServiceError, http
 
         try:
             return http("GET", address, timeout=2).status in statuses

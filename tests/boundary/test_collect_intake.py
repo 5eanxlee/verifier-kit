@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import sh
 
-from vision import Fail, Fault, collect, config, intake
+from verifier_kit import Fail, Fault, collect, config, intake
 
 CAPTURE = Path(config.CAPTURE_DIR)
 CLEAN_GIT = {
@@ -242,14 +242,112 @@ def test_apply_keeps_graded_paths_and_puts_everything_else_back(settings, reposi
     assert (clean / "src" / "a.py").read_text() == "def a():\n    return 10\n"
     assert (clean / "src" / "new.py").exists() and not (clean / "src" / "b.py").exists()
     assert (clean / "src" / "renamed.py").exists() and not (clean / "src" / "moved.py").exists()
-    assert os.path.islink(clean / "src" / "link")
+    assert not os.path.lexists(clean / "src" / "link")
     assert (clean / "docs" / "readme.md").read_text() == "docs\n"
     assert not (clean / "notes.txt").exists() and not (clean / "src" / "data.bin").exists()
     assert [str(path) for path in clean.rglob("*") if os.lstat(path).st_uid != 0] == []
-    from vision import outcome
+    from verifier_kit import outcome
 
     noted = outcome._run.details["intake"]
     assert "docs/readme.md" in noted["ignored_paths"] and "notes.txt" in noted["ignored_paths"]
+    assert "src/link (a link out of the tree)" in noted["ignored_paths"]
+
+
+def test_a_link_out_of_the_tree_is_put_back_and_one_inside_is_kept(settings, repositories):
+    """Root's own reading of a graded path must never land on a file outside the tree."""
+    work, clean, baseline = repositories
+    sh(
+        """
+        ln -s a.py src/inner
+        ln -s missing.py src/dangling
+        ln -s /etc/passwd src/absolute
+        ln -s ../../etc/passwd src/climbing
+        mkdir -p src/deep && ln -s ../.. src/deep/top && ln -s top/../etc/passwd src/deep/sneak
+        rm src/b.py && ln -s /etc/hostname src/b.py
+        """,
+        user="agent",
+        cwd=work,
+    )
+    run_collect(settings, baseline, work)
+    settings(intake="patch", root=str(clean), baseline=baseline, graded=["src/**"], agent_user="agent")
+    intake.apply()
+    source = clean / "src"
+    assert os.readlink(source / "inner") == "a.py" and os.readlink(source / "dangling") == "missing.py"
+    # Each of these two links stays inside when read alone; the second leaves the tree through the first.
+    assert os.readlink(source / "deep" / "top") == "../.." and not os.path.lexists(source / "deep" / "sneak")
+    assert not os.path.lexists(source / "absolute") and not os.path.lexists(source / "climbing")
+    assert not os.path.islink(source / "b.py") and (source / "b.py").read_text() == "def b():\n    return 2\n"
+    from verifier_kit import outcome
+
+    noted = outcome._run.details["intake"]["ignored_paths"]
+    assert {name for name in noted if name.endswith("(a link out of the tree)")} == {
+        f"src/{name} (a link out of the tree)" for name in ("absolute", "climbing", "deep/sneak", "b.py")
+    }
+
+
+def test_a_new_file_is_captured_beside_an_excluding_pattern(settings, repositories):
+    """Given such a pattern, `git add` in several versions of Git leaves new files out of the index."""
+    work, _, baseline = repositories
+    edit_as_agent(work)
+    sh(
+        """
+        mkdir -p src/pkg src/gen
+        printf 'deep = 1\n' > src/pkg/deep.py
+        printf 'x' > src/pkg/native.so
+        printf 'generated = 1\n' > src/gen/out.py
+        """,
+        user="agent",
+        cwd=work,
+    )
+    for ignored in (["**/*.so", "src/gen/**"], ["**/*.so", "src/gen"], ["src/**/*.so", "**/gen/**"]):
+        _, done = run_collect(settings, baseline, work, ignored=ignored)
+        assert done.returncode == 0, done.stderr.decode()
+        patch = (CAPTURE / "patch.diff").read_bytes()
+        assert b"src/new.py" in patch and b"src/pkg/deep.py" in patch and b"-def b()" in patch, ignored
+        assert b"native.so" not in patch and b"src/gen" not in patch, ignored
+    # A pattern for files does not take what lies below a folder of a matching name.
+    sh("mkdir -p src/odd.so && printf 'inside = 1\n' > src/odd.so/inside.py", user="agent", cwd=work)
+    run_collect(settings, baseline, work, ignored=["**/*.so"])
+    assert b"src/odd.so/inside.py" in (CAPTURE / "patch.diff").read_bytes()
+
+
+def test_files_that_gitignore_keeps_out_are_listed(settings, repositories):
+    """A new source file in a folder the repository ignores is not part of the change, and the details say so."""
+    work, clean, baseline = repositories
+    edit_as_agent(work)
+    sh(
+        "mkdir -p src/build && printf 'made = 1\n' > src/build/made.py && printf 'o' > src/build/made.o",
+        user="agent",
+        cwd=work,
+    )
+    _, done = run_collect(settings, baseline, work, graded=["src/**/*.py", "docs/**"], ignored=["src/**/skip*.py"])
+    assert done.returncode == 0, done.stderr.decode()
+    assert record()["status"] == "captured"
+    assert b"src/build" not in (CAPTURE / "patch.diff").read_bytes()
+    assert (CAPTURE / "gitignored.list").read_bytes() == b"src/build/made.py\0"
+    settings(intake="patch", root=str(clean), baseline=baseline, graded=["src/**/*.py", "docs/**"], agent_user="agent")
+    intake.apply()
+    from verifier_kit import outcome
+
+    noted = outcome._run.details["intake"]
+    assert noted["gitignored_paths"] == ["src/build/made.py"] and noted["gitignored_path_count"] == 1
+    assert not (clean / "src" / "build").exists()
+
+
+def test_a_capture_taken_under_the_kits_earlier_name_is_still_read(settings, repositories):
+    """A trial collected before the kit was renamed keeps its capture where that version put it."""
+    work, clean, baseline = repositories
+    edit_as_agent(work)
+    run_collect(settings, baseline, work)
+    earlier = Path(config.EARLIER_CAPTURE_DIR)
+    shutil.rmtree(earlier, ignore_errors=True)
+    CAPTURE.rename(earlier)
+    try:
+        settings(intake="patch", root=str(clean), baseline=baseline, graded=["src/**"], agent_user="agent")
+        intake.apply()
+        assert (clean / "src" / "new.py").read_text() == "new = True\n"
+    finally:
+        shutil.rmtree(earlier, ignore_errors=True)
 
 
 def test_a_patch_that_does_not_apply_scores_zero(settings, repositories):
@@ -339,7 +437,7 @@ def test_a_root_agents_processes_are_frozen_and_the_step_still_finishes(settings
 
 
 def test_pattern_rules_agree_with_git(repositories):
-    from vision import files
+    from verifier_kit import files
 
     work, _, _ = repositories
     sh(
@@ -416,7 +514,7 @@ def test_only_the_graded_paths_are_packed_and_unpacked(settings, delivery, agent
     assert os.readlink(delivery / "src" / "alias.py") == "deep/util.py"
     assert not os.path.lexists(delivery / "src" / "leak.py") and not os.path.lexists(delivery / "src" / "pipe.py")
     assert [path for path in delivery.rglob("*") if os.lstat(path).st_uid != 0] == []
-    from vision import outcome
+    from verifier_kit import outcome
 
     noted = outcome._run.details["intake"]
     assert noted["files"] == 2 and any(name.startswith("src/leak.py") for name in noted["ignored_paths"])
@@ -482,12 +580,12 @@ def test_a_single_file_is_delivered_only_as_a_file(settings, agent):
 
 
 def test_a_capture_written_by_hand_is_graded_like_a_collected_one(settings, delivery, agent, tmp_path):
-    from vision import task as tasks
+    from verifier_kit import task as tasks
 
     folder = tmp_path / "task"
     folder.mkdir()
     (folder / "task.toml").write_text(
-        f'[metadata.vision]\nintake = "files"\nroot = "{delivery}"\ngraded = ["src/**/*.py", "src/*.py"]\n'
+        f'[metadata.verifier-kit]\nintake = "files"\nroot = "{delivery}"\ngraded = ["src/**/*.py", "src/*.py"]\n'
     )
     tasks.capture(folder, delivery, CAPTURE)
     settings(intake="files", root=str(delivery), graded=["src/**/*.py", "src/*.py"])
@@ -655,7 +753,7 @@ def test_a_hard_link_to_a_file_that_is_not_graded_is_left_out_alone(settings, tm
 
 def test_a_planted_setting_does_not_run_when_the_grader_adds_its_own_files(settings, repositories, tmp_path):
     """After a session owned the tree, its repository's settings are the submission's."""
-    from vision import Session
+    from verifier_kit import Session
 
     _, clean, _ = repositories
     open_folder = Path("/tmp/planted-setting")

@@ -6,4 +6,4 @@ rm -rf dist
 SOURCE_DATE_EPOCH=1767225600 uv build --wheel --out-dir dist
 sha256sum dist/*.whl 2>/dev/null || shasum -a 256 dist/*.whl
 # The example task carries the wheel just built.
-PYTHONPATH=src python3 -m vision init examples/sums --wheel "dist/vision-$(PYTHONPATH=src python3 -m vision version)-py3-none-any.whl"
+PYTHONPATH=src python3 -m verifier_kit init examples/sums --wheel "dist/verifier_kit-$(PYTHONPATH=src python3 -m verifier_kit version)-py3-none-any.whl"

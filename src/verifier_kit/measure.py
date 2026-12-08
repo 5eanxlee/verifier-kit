@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from vision.session import Result, Session
+    from verifier_kit.session import Result, Session
 
 __all__ = ["Measurement", "sample"]
 

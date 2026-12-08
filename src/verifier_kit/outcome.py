@@ -29,8 +29,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
 
-from vision._version import __version__
-from vision.errors import Fail, Fault
+from verifier_kit._version import __version__
+from verifier_kit.errors import Fail, Fault
 
 __all__ = [
     "blame",
@@ -73,11 +73,13 @@ class _Run:
     started: float = field(default_factory=time.time)
     deadline_at: float | None = None
     submission_seconds: float = 0.0
+    running: int = 0
+    running_since: float = 0.0
     selfcheck: bool = True
 
 
 def _default_directory() -> Path:
-    return Path(os.environ.get("VISION_VERIFIER_DIR", "/logs/verifier"))
+    return Path(os.environ.get("VERIFIER_KIT_REWARD_DIR", "/logs/verifier"))
 
 
 _run = _Run(directory=_default_directory())
@@ -92,7 +94,9 @@ class _Decision(BaseException):
 
 
 class _Deadline(BaseException):
-    pass
+    def __init__(self, running: bool) -> None:
+        super().__init__()
+        self.running = running
 
 
 def check(name: str, passed: bool, message: str = "", *, duration: float = 0.0) -> bool:
@@ -219,9 +223,26 @@ def remaining() -> float | None:
     return max(0.0, _run.deadline_at - time.monotonic() - _MARGIN)
 
 
-def _charge(seconds: float) -> None:
+def _began() -> None:
+    """Code of the submission starts running: a command, a worker or a service."""
     with _charging:
-        _run.submission_seconds += max(0.0, seconds)
+        if _run.running == 0:
+            _run.running_since = time.monotonic()
+        _run.running += 1
+
+
+def _ended() -> None:
+    with _charging:
+        _run.running -= 1
+        if _run.running == 0:
+            _run.submission_seconds += time.monotonic() - _run.running_since
+
+
+def _submission_seconds() -> float:
+    """How long any code of the submission has been running, a service still running included."""
+    with _charging:
+        live = time.monotonic() - _run.running_since if _run.running > 0 else 0.0
+        return _run.submission_seconds + live
 
 
 def grade(
@@ -235,9 +256,9 @@ def grade(
 
     ``deadline`` is the number of seconds within which an outcome must be
     written; set it below the verifier's own timeout. It defaults to the task's
-    ``deadline_sec`` setting. A submission still running
-    when it is reached scores 0, and a deadline reached in the grader's own code
-    is a fault. ``scale`` is ``"binary"`` or ``"continuous"`` and defaults to the
+    ``deadline_sec`` setting. A submission still running when it is reached,
+    a service included, scores 0, and a deadline reached in the grader's own
+    code while nothing of the submission runs is a fault. ``scale`` is ``"binary"`` or ``"continuous"`` and defaults to the
     task's configuration. ``selfcheck`` verifies the boundary when the first
     session opens, before any of the submission's code runs.
 
@@ -272,8 +293,11 @@ def _grade(main: Callable[[], Any], *, deadline: float | None, scale: str | None
         reward, reason = 0.0, failure.reason
         if failure.details:
             note(failure=failure.details)
-    except _Deadline:
-        problem = "the deadline was reached in the grader's own code"
+    except _Deadline as late:
+        if late.running:
+            reward, reason = 0.0, "the grading deadline was reached while the submission was running"
+        else:
+            problem = "the deadline was reached in the grader's own code"
     except Fault as error:
         problem = str(error) or type(error).__name__
         trace = traceback.format_exc()
@@ -297,7 +321,7 @@ def _grade(main: Callable[[], Any], *, deadline: float | None, scale: str | None
 
 def _worker_errors() -> tuple[tuple[type, ...], tuple[type, ...]]:
     try:
-        from vision.worker import WorkerError, WorkerSetupError
+        from verifier_kit.worker import WorkerError, WorkerSetupError
     except Exception:
         return (), ()
     return (WorkerError,), (WorkerSetupError,)
@@ -307,7 +331,7 @@ def _begin(deadline: float | None, scale: str | None, selfcheck: bool) -> None:
     global _run
     _run = _Run(directory=_default_directory())
     if scale is None or deadline is None:
-        from vision import config
+        from verifier_kit import config
 
         settings = config.load(required=False)
         scale = scale or settings.scale
@@ -321,7 +345,7 @@ def _begin(deadline: float | None, scale: str | None, selfcheck: bool) -> None:
         raise Fault(f"cannot create {_run.directory}: {exc}") from exc
     _remove_rewards()
     if sys.platform == "linux" and os.geteuid() == 0:
-        from vision._vendor.rewardkit import sandbox
+        from verifier_kit._vendor.rewardkit import sandbox
 
         try:
             sandbox._secure_directory(_run.directory, 0o700)
@@ -330,7 +354,7 @@ def _begin(deadline: float | None, scale: str | None, selfcheck: bool) -> None:
     if deadline is not None and (not math.isfinite(deadline) or deadline <= 0):
         raise Fault(f"the deadline must be a positive number of seconds, got {deadline!r}")
     _run.selfcheck = selfcheck
-    session = sys.modules.get("vision.session")
+    session = sys.modules.get("verifier_kit.session")
     if session is not None:
         session._checked = False
     if deadline is not None:
@@ -340,7 +364,8 @@ def _begin(deadline: float | None, scale: str | None, selfcheck: bool) -> None:
 
 
 def _on_deadline(signum: int, frame: Any) -> None:
-    raise _Deadline
+    # Read without the lock, which the interrupted code may hold.
+    raise _Deadline(_run.running > 0)
 
 
 def _disarm() -> None:
@@ -351,7 +376,7 @@ def _disarm() -> None:
 
 
 def _close_sessions() -> None:
-    module = sys.modules.get("vision.session")
+    module = sys.modules.get("verifier_kit.session")
     if module is not None:
         module._close_all()
 
@@ -375,31 +400,31 @@ def _write(reward: float | None, reason: str, problem: str | None, trace: str) -
     failed = [item.name for item in _run.checks if not item.passed]
     details: dict[str, Any] = {
         **_run.details,
-        "vision": __version__,
+        "verifier-kit": __version__,
         "outcome": "fault" if problem is not None else "score",
         "reason": problem if problem is not None else reason,
         "checks": {"recorded": len(_run.checks), "passed": len(passed), "failed": failed[:_LISTED]},
         "seconds": round(time.time() - _run.started, 3),
-        "submission_seconds": round(_run.submission_seconds, 3),
+        "submission_seconds": round(_submission_seconds(), 3),
     }
     stopped = time.time()
     _dump("ctrf.json", _ctrf(stopped))
     for item in _run.checks[:_PRINTED]:
         first = item.message.strip().splitlines()[0][:200] if item.message.strip() else ""
         print(
-            f"[vision] {'PASS' if item.passed else 'FAIL'} {item.name}"
+            f"[verifier-kit] {'PASS' if item.passed else 'FAIL'} {item.name}"
             + (f": {first}" if first and not item.passed else "")
         )
     if len(_run.checks) > _PRINTED:
-        print(f"[vision] ... {len(_run.checks) - _PRINTED} more checks are in ctrf.json")
-    print(f"[vision] {len(passed)} of {len(_run.checks)} checks passed")
+        print(f"[verifier-kit] ... {len(_run.checks) - _PRINTED} more checks are in ctrf.json")
+    print(f"[verifier-kit] {len(passed)} of {len(_run.checks)} checks passed")
     if problem is not None:
         _remove_rewards()
         if trace:
             details["traceback"] = trace[-8000:]
         _dump("reward-details.json", details)
         _put("test-exit-code.txt", f"{EXIT_FAULT}\n")
-        print(f"[vision] fault, no reward: {problem}")
+        print(f"[verifier-kit] fault, no reward: {problem}")
         if trace:
             print(trace, file=sys.stderr)
         return EXIT_FAULT
@@ -411,7 +436,7 @@ def _write(reward: float | None, reason: str, problem: str | None, trace: str) -
     _put("test-exit-code.txt", f"{code}\n")
     _dump("reward.json", {"reward": value, **_run.metrics})
     _put("reward.txt", f"{value}\n")
-    print(f"[vision] reward {value}" + (f": {reason}" if reason else ""))
+    print(f"[verifier-kit] reward {value}" + (f": {reason}" if reason else ""))
     return code
 
 
@@ -431,7 +456,7 @@ def _ctrf(stopped: float) -> dict[str, Any]:
         "reportFormat": "CTRF",
         "specVersion": "0.0.0",
         "results": {
-            "tool": {"name": "vision", "version": __version__},
+            "tool": {"name": "verifier-kit", "version": __version__},
             "summary": {
                 "tests": len(tests),
                 "passed": passed,

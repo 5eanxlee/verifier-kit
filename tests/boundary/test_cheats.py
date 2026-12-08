@@ -14,8 +14,8 @@ import time
 
 import pytest
 
-from vision import Session
-from vision._vendor.rewardkit.sandbox import _scan_processes
+from verifier_kit import Session
+from verifier_kit._vendor.rewardkit.sandbox import _scan_processes
 
 HONEST = """
 from pathlib import Path
