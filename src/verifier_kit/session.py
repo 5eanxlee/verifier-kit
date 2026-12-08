@@ -461,10 +461,21 @@ def _base(uid: int) -> Path:
     os.chmod(_HOMES, 0o755)
     # A session with this number that was cut short may have left its folder.
     _discard(uid)
-    base = _HOMES / str(uid)
+    base = _HOMES / _folder(uid)
     os.mkdir(base, 0o755)
     os.chmod(base, 0o755)
     return base
+
+
+def _folder(uid: int) -> str:
+    """The name of a session's folder: as long for one user as for any other.
+
+    The home's path is in every command's environment twice, as HOME and as
+    TMPDIR. A program's stack begins after its environment, so an environment
+    whose size varied with the user would shift what a program measures about
+    itself, such as a count of instructions, from one session to the next.
+    """
+    return f"{uid:010d}"
 
 
 def _discard(uid: int) -> None:
@@ -476,7 +487,7 @@ def _discard(uid: int) -> None:
     try:
         # rm is not limited by the tree's depth, and it starts in the open folder, whatever its path has become.
         subprocess.run(
-            ["rm", "-rf", "--", str(uid)],
+            ["rm", "-rf", "--", _folder(uid)],
             cwd=f"/proc/self/fd/{parent}",
             env={"PATH": _PATH},
             stdin=subprocess.DEVNULL,
@@ -485,10 +496,10 @@ def _discard(uid: int) -> None:
             timeout=_DISCARD_SECONDS,
         )
         try:
-            os.stat(str(uid), dir_fd=parent, follow_symlinks=False)
+            os.stat(_folder(uid), dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return
-        raise OSError(f"{_HOMES / str(uid)} could not be removed")
+        raise OSError(f"{_HOMES / _folder(uid)} could not be removed")
     finally:
         os.close(parent)
 

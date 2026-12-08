@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.1 (2026-12-08)
+
+- The environment a session gives a command has the same size in every session. `HOME` and `TMPDIR` held the
+  session's user number as it is written, with five to ten digits, so the environment's size, and with it where a
+  program's stack begins, varied between sessions. A count of instructions taken in two sessions could differ by
+  about a thousandth for the same work. The home's folder is now named by the number padded to ten digits.
+
 ## 2.3.0 (2026-12-08)
 
 - `outcome.observations` compares the lines a run wrote with the lines the grader expected, exactly, in order and

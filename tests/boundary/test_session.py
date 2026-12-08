@@ -262,6 +262,22 @@ def test_a_session_can_list_every_folder_above_its_home_and_change_none(tree, pr
     assert not home.parent.exists()
 
 
+def test_the_environment_is_the_same_size_in_every_session(private):
+    """A program's stack begins after its environment, so a size that varied with the user would move what a
+    program measures about itself, such as a count of instructions, between two sessions."""
+    sizes, widths, homes = set(), set(), set()
+    for opened in range(60):
+        with Session(private_paths=[private]) as run:
+            sizes.add(run("wc -c < /proc/self/environ", timeout=10).stdout)
+            widths.add(len(str(run.uid)))
+            homes.add(len(str(run.home)))
+            assert run.home.parent.name == f"{run.uid:010d}"
+        if opened >= 5 and len(widths) > 1:
+            break
+    assert len(widths) > 1, "every user number drawn had the same number of digits"
+    assert len(sizes) == 1 and len(homes) == 1
+
+
 def test_namespaces_without_the_privilege_are_a_fault_and_not_a_weaker_boundary(settings, private):
     if os.environ.get("VERIFIER_KIT_TEST_NAMESPACES") == "1":
         pytest.skip("this container has the privilege")

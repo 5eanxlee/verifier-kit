@@ -244,7 +244,10 @@ throwaway unprivileged user and the folder it works in. Use it with `with`.
 
 The session's home is `session.home`, a folder of its own under `/run/verifier-kit/`, and it is also the session's
 `TMPDIR`. Every folder above it can be listed by the session's user and changed only by root, so a program that
-reads each folder of its own path works there, and the path always leads to the home.
+reads each folder of its own path works there, and the path always leads to the home. The path is as long in
+one session as in any other, so the environment a command starts with has the same size in every session: a
+count of instructions or another measurement that depends on where a program's stack begins can be compared
+between two sessions.
 
 A command starts as it would under a shell: with the default signal handling, so that a pipeline's writer ends
 quietly when its reader has gone, and with standard streams it owns, so that it can reopen `/dev/stdin`,
@@ -396,7 +399,9 @@ Use `Worker` for scripts, small programs and parsers of risky files. Use `Sessio
 prepared folder, when the folder is too large to copy for each call, or when limits or measurements are needed.
 A command run by `Worker` cannot reopen its standard streams by path; use a `Session` for scripts that write to
 `/dev/stderr`. What a worker's user left in the shared temporary folders is removed after each call, as for a
-session. A worker's working folder lies under folders that its user cannot list, so a program that reads each
+session. A worker's `HOME` and `TMPDIR` hold its user's number, which has from five to ten digits, so the size of
+its environment varies from call to call; take measurements that are compared with each other in sessions. A
+worker's working folder lies under folders that its user cannot list, so a program that reads each
 folder of its own path, as some glob implementations do, should run in a `Session`.
 
 ## `verifier_kit.run_as`
