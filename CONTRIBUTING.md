@@ -38,8 +38,8 @@ suite; `tests/unit/test_vendor.py` fails until the hashes match.
 
 ## Templates and versions
 
-- Templates live in `src/vision/templates/`. When a release changes one, keep the previous text under
-  `templates/history/<previous version>/`, so that `vision update` can merge a task's edits.
+- Templates live in `src/vision/templates/`. When a release changes one that tasks take a copy of, keep the
+  previous text under `templates/history/<previous version>/`, so that `vision update` can merge a task's edits.
 - The version is in `src/vision/_version.py`. A release is the wheel `tools/build.sh` produces; the same source always
   gives the same bytes, and tasks are checked against that hash.
 - A released version never changes: not its wheel, not its templates, not what its collect step writes. Any change

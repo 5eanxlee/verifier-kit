@@ -21,7 +21,7 @@ Task     its inputs, how to drive its program, what counts as correct
 | `intake` and the collect step | Capture the agent's work when it finishes and hand it to the grader: a change to a repository, a delivered folder or file, or a snapshot from a side service. The collect step is generated from a few settings in `task.toml`. Only the graded paths count; anything else is put back or left behind, and ignored. |
 | `outcome` | The only code that writes the reward. A run ends as a score, as a 0 with its reason for anything the agent caused, or with no reward when the grader itself failed, which Harbor records as an error and never as a score. |
 | `measure` | Wall time, CPU time and peak memory of a command, taken by the grader from outside it. |
-| `judge` | Model-based judging through rewardkit's judges, with a default prompt. |
+| `judge` | Model-based judging through rewardkit's judges, with a default prompt and three verdicts. |
 | `vision` command | Adds the kit to a task, regenerates the generated parts, merges template updates and checks tasks against the kit's rules. |
 
 ## A task that uses it
@@ -92,7 +92,7 @@ Each task carries the kit as one wheel in `tests/vision/`, so a delivered task i
 
 ```bash
 tools/build.sh                                   # writes dist/vision-<version>-py3-none-any.whl
-python3 -m vision init path/to/task --wheel dist/vision-1.0.0-py3-none-any.whl
+python3 -m vision init path/to/task --wheel dist/vision-1.1.0-py3-none-any.whl
 python3 -m vision check path/to/task
 ```
 

@@ -55,7 +55,7 @@ prepare() {
 }
 report() {
   [ -n "$prepared" ] || prepare
-  printf '{"vision": "1.0.0", "kind": "patch", "baseline": "6dbf2a41e4c4018232bc07b641d63eb6a0c3e172", "status": "%s", "reason": "%s", "stopped": "%s", "bytes": %s, "files": %s, "sha256": "%s"}\n' \
+  printf '{"vision": "1.1.0", "kind": "patch", "baseline": "6dbf2a41e4c4018232bc07b641d63eb6a0c3e172", "status": "%s", "reason": "%s", "stopped": "%s", "bytes": %s, "files": %s, "sha256": "%s"}\n' \
     "$1" "$2" "$stopped" "${3:-0}" "${4:-0}" "${5:-}" > "$out/capture.json.partial" \
     && mv -f "$out/capture.json.partial" "$out/capture.json"
   exit 0

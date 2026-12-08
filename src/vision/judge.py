@@ -1,11 +1,12 @@
 """Judging with a model.
 
-Vision uses rewardkit's judges as they are and adds one thing: a default prompt.
-A task that judges with a model installs ``harbor-rewardkit`` in its verifier
-image; no other task needs it.
+Vision uses rewardkit's judges as they are and adds one thing: a default prompt,
+whose verdicts are MET, UNMET and CANNOT_ASSESS. A task that judges with a model
+installs ``harbor-rewardkit`` in its verifier image; no other task needs it.
 
     result = judge.ask(
         ["States the refund window in days.", "Does not promise a refund outside the window."],
+        request=Path("/tests/request.md").read_text(),
         files=["/app/reply.md"],
         model="anthropic/claude-opus-5-5",
     )
@@ -20,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -30,14 +30,39 @@ from typing import Any
 from vision import files as safe
 from vision.errors import Fault
 
-__all__ = ["CANNOT_ASSESS", "Judgement", "Verdict", "ask", "default_prompt"]
+__all__ = ["CANNOT_ASSESS", "MET", "UNMET", "Judgement", "Verdict", "ask", "default_prompt"]
 
+MET = "MET"
+UNMET = "UNMET"
 CANNOT_ASSESS = "CANNOT_ASSESS"
+
+
+class _Verdicts:
+    """The three verdicts, as a rewardkit output format."""
+
+    def normalize(self, raw: Any) -> float:
+        # rewardkit asks again after a reply it cannot read, so a stray word is never taken for UNMET.
+        if raw not in (MET, UNMET, CANNOT_ASSESS):
+            raise ValueError(f"{raw!r} is not one of the verdicts {self.prompt_fragment()}")
+        return 1.0 if raw == MET else 0.0
+
+    def prompt_fragment(self) -> str:
+        return f'"{MET}", "{UNMET}" or "{CANNOT_ASSESS}"'
+
+    def json_schema(self) -> dict[str, Any]:
+        # rewardkit may show the first value as every criterion's example.
+        return {"type": "string", "enum": [UNMET, MET, CANNOT_ASSESS]}
 
 
 @dataclass(frozen=True)
 class Verdict:
-    """One criterion's answer: the majority of the samples."""
+    """One criterion's verdict, decided by the samples.
+
+    ``met`` is true where more than half the samples returned MET, and
+    ``votes`` says which did. ``cannot_assess`` is true where the criterion is
+    not met and at least as many samples lacked evidence as returned UNMET.
+    ``reasoning`` is that of the first sample that agrees with the verdict.
+    """
 
     name: str
     met: bool
@@ -56,7 +81,11 @@ class Judgement:
 
 
 def default_prompt() -> str:
-    """The prompt used when a task supplies none. ``{criteria}`` marks where the criteria go."""
+    """The prompt used when a task supplies none.
+
+    ``{request}`` marks where the request goes and ``{criteria}`` where the
+    criteria and the form of the reply go.
+    """
     return resources.files("vision.templates").joinpath("judge-prompt.md").read_text()
 
 
@@ -86,11 +115,19 @@ def _copies(paths: Sequence[str | os.PathLike[str]], into: Path) -> tuple[str, .
     return tuple(shown)
 
 
+def _decide(words: Sequence[str]) -> str:
+    """MET where more than half the samples say so; otherwise the commoner of the other two verdicts."""
+    if words.count(MET) * 2 > len(words):
+        return MET
+    return CANNOT_ASSESS if words.count(CANNOT_ASSESS) >= words.count(UNMET) else UNMET
+
+
 def ask(
     criteria: Sequence[Any],
     *,
     files: Sequence[str | os.PathLike[str]],
     model: str,
+    request: str | None = None,
     prompt: str | os.PathLike[str] | None = None,
     samples: int = 1,
     guard: bool = True,
@@ -100,12 +137,15 @@ def ask(
 ) -> Judgement:
     """Ask a model whether the files meet each criterion.
 
-    ``criteria`` are sentences, each answered yes or no, or rewardkit
-    ``Criterion`` objects. ``prompt`` is a file holding the task's own prompt
-    with a ``{criteria}`` placeholder; the default prompt is used without it.
-    ``samples`` is odd, and each verdict is the majority. ``guard`` also asks
-    whether the work contains text addressed to the judge, reported as
-    ``flagged``.
+    ``criteria`` are sentences, each given the verdict MET, UNMET or
+    CANNOT_ASSESS and named ``criterion-1``, ``criterion-2`` and so on, or
+    rewardkit ``Criterion`` objects, which keep their own names and formats.
+    ``request`` is the text of what the work was asked to do; the default
+    prompt needs it. ``prompt`` is a file holding the task's own prompt, with a
+    ``{criteria}`` placeholder and, where it shows the request, a ``{request}``
+    placeholder; the default prompt is used without it. ``samples`` is odd, and
+    each verdict is the majority. ``guard`` also asks whether the work contains
+    text addressed to the judge, reported as ``flagged``.
 
     ``files`` are the submission's: files, or folders whose files are all
     shown. The judge is given copies of the regular files among them, read
@@ -115,7 +155,7 @@ def ask(
     """
     try:
         from rewardkit.judges import arun_llm
-        from rewardkit.models import Binary, Criterion, LLMJudge
+        from rewardkit.models import Criterion, LLMJudge
     except ImportError as exc:
         raise Fault("judging needs the harbor-rewardkit package in the verifier image") from exc
     if samples < 1 or samples % 2 == 0:
@@ -123,10 +163,20 @@ def ask(
     template = Path(prompt).read_text() if prompt is not None else default_prompt()
     if "{criteria}" not in template:
         raise Fault("the judge prompt has no {criteria} placeholder")
+    if ("{request}" in template) != (request is not None):
+        raise ValueError(
+            "the judge prompt shows the request, so pass request"
+            if request is None
+            else "the judge prompt has no {request} placeholder to show the request"
+        )
+    if request is not None:
+        if not request.strip() or "{criteria}" in request:
+            raise ValueError("the request must be nonempty text without a {criteria} placeholder")
+        template = template.replace("{request}", request.strip())
     asked = [
         item
         if isinstance(item, Criterion)
-        else Criterion(description=str(item), name=f"criterion-{index}", output_format=Binary())
+        else Criterion(description=str(item), name=f"criterion-{index}", output_format=_Verdicts())
         for index, item in enumerate(criteria, 1)
     ]
     if not asked:
@@ -158,17 +208,18 @@ def ask(
         failed = [score.error for score in scores if score.error]
         if failed:
             raise Fault(f"the judge returned no verdict for {scores[0].name}: {failed[0]}")
-        votes = tuple(score.value >= 0.5 for score in scores)
-        met = Counter(votes).most_common(1)[0][0]
-        chosen = next(score for score, vote in zip(scores, votes, strict=True) if vote == met)
-        reasoning = chosen.reasoning or ""
+        words = [
+            MET if score.value >= 0.5 else CANNOT_ASSESS if score.raw == CANNOT_ASSESS else UNMET for score in scores
+        ]
+        decided = _decide(words)
+        chosen = scores[words.index(decided)]
         verdicts.append(
             Verdict(
                 name=scores[0].name,
-                met=met,
-                cannot_assess=not met and reasoning.lstrip().startswith(CANNOT_ASSESS),
-                reasoning=reasoning,
-                votes=votes,
+                met=decided == MET,
+                cannot_assess=decided == CANNOT_ASSESS,
+                reasoning=chosen.reasoning or "",
+                votes=tuple(word == MET for word in words),
             )
         )
     flags = [result.guard for result in results if result.guard is not None]

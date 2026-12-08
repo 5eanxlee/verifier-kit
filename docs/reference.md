@@ -366,25 +366,39 @@ relative to it, and never follows a link below the root.
 ```python
 from vision import judge
 
-result = judge.ask(criteria, files=["/app/reply.md"], model="anthropic/claude-opus-5-5", samples=3)
+result = judge.ask(
+    criteria, request=request, files=["/app/reply.md"], model="anthropic/claude-opus-5-5", samples=3
+)
 ```
 
-**`judge.ask(criteria, *, files, model, prompt=None, samples=1, guard=True, reasoning_effort="medium", timeout=300, reference=None)`**
+**`judge.ask(criteria, *, files, model, request=None, prompt=None, samples=1, guard=True, reasoning_effort="medium", timeout=300, reference=None)`**
 asks a model whether the files meet each criterion, through rewardkit's judges. It needs the `harbor-rewardkit`
 package in the verifier image, the model's credentials in `[verifier.env]` and a network policy that admits the
 model's endpoint.
 
-- `criteria`: sentences, each answered yes or no, or rewardkit `Criterion` objects.
+- `criteria`: sentences, each given one of three verdicts and named `criterion-1`, `criterion-2` and so on in the
+  order given. `MET`: the evidence shows that the requirement holds. `UNMET`: it shows that it does not.
+  `CANNOT_ASSESS`: evidence the judge needed was not given to it. Write each sentence so that it can be decided
+  alone, and say in it which file or part of the work it concerns. A rewardkit `Criterion` object may be given in
+  place of a sentence and keeps its own name and format.
+- `request`: the text of what the work was asked to do, such as the task's instruction. The judge is told to grade
+  the work alone and to give no credit for what only the request says. The default prompt needs it.
 - `files`: the submission's files, or folders whose files are all shown. The judge is given copies of the regular
   files among them, read without following a link anywhere in their paths, so a link the submission made never
   shows the judge a file of the grader's. `reference` is the grader's own and is passed as it is.
-- `prompt`: a file holding the task's own prompt, with a `{criteria}` placeholder. Without it the default prompt is
-  used; `judge.default_prompt()` returns its text.
-- `samples`: an odd number; each verdict is the majority.
+- `prompt`: a file holding the task's own prompt. `{criteria}` marks where the criteria and the form of the reply
+  go, and `{request}`, where the prompt has it, where the request goes. Without `prompt` the default prompt is
+  used; `judge.default_prompt()` returns its text, the place to start a task's own from.
+- `samples`: an odd number. A criterion is met where more than half the samples return `MET`; otherwise its verdict
+  is the commoner of `UNMET` and `CANNOT_ASSESS`, and `CANNOT_ASSESS` where they tie.
 - `guard`: also ask whether the work contains text addressed to the judge.
 
 It returns a `Judgement`: `verdicts`, each with `name`, `met`, `cannot_assess`, `reasoning` and `votes`; `flagged`,
-true when the work addressed the judge; and `warnings`. A judge call that fails or returns no verdict raises `Fault`.
+true when the work addressed the judge; and `warnings`. `reasoning` is the judge's citation of its evidence, taken
+from the first sample that agrees with the verdict, and `votes` says which samples returned `MET`. A verdict with
+`cannot_assess` set means evidence did not reach the judge: check that the files it names were collected before
+treating it as unmet. A judge call that fails, or a reply that is not one of the three verdicts after rewardkit has
+asked again, raises `Fault`.
 
 ## Errors
 
