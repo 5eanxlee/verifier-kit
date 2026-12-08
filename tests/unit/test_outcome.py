@@ -226,3 +226,89 @@ def test_time_the_submission_runs_is_counted_once_and_while_it_runs(graded):
     code, files = graded(main)
     counted = json.loads(files["reward-details.json"])["submission_seconds"]
     assert code == 0 and 0.35 <= seen["live"] < 0.6 and abs(counted - seen["live"]) < 0.05
+
+
+EXPECTED = ["put a 1", "get a 1", "count 2"]
+
+
+def observed(output, expected, **options):
+    outcome._run.checks.clear()
+    passed = outcome.observations("lines", output, expected, **options)
+    (recorded,) = outcome._run.checks
+    outcome._run.checks.clear()
+    assert recorded.passed is passed and recorded.name == "lines"
+    return passed, recorded.message
+
+
+def test_observations_pass_only_when_every_line_is_the_expected_one():
+    assert observed("put a 1\nget a 1\ncount 2\n", EXPECTED) == (True, "")
+    assert observed(b"put a 1\nget a 1\ncount 2", EXPECTED) == (True, "")
+    assert observed("put a 1\nget a 1\n", EXPECTED) == (False, "line 3: expected 'count 2', got no line; 2 came")
+    assert observed("put a 1\nget a 1\ncount 2\ncount 3\n", EXPECTED) == (
+        False,
+        "line 4: expected no further line, got 'count 3'",
+    )
+    assert observed("put a 1\nget a 2\ncount 2\n", EXPECTED) == (False, "line 2: expected 'get a 1', got 'get a 2'")
+    assert not observed("get a 1\nput a 1\ncount 2\n", EXPECTED)[0]
+    assert observed("", []) == (True, "") and observed("\n", [""])[0] and not observed("\n", [])[0]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "put a 1 \nget a 1\ncount 2\n",
+        " put a 1\nget a 1\ncount 2\n",
+        "put a 1\r\nget a 1\r\ncount 2\r\n",
+        "put a 1\nget a 1\ncount 2\n\n",
+        "\nput a 1\nget a 1\ncount 2\n",
+        "PUT A 1\nget a 1\ncount 2\n",
+    ],
+)
+def test_nothing_of_an_observation_is_trimmed_or_folded(output):
+    assert not observed(output, EXPECTED)[0]
+
+
+def test_with_a_marker_only_marked_lines_are_observations():
+    """What else the program prints, a verdict of its own included, counts neither way."""
+    output = b"building...\nOBS put a 1\nPASS\nOBS get a 1\n\xff\xfe noise\n OBS not at the start\nOBS count 2\nok\n"
+    assert observed(output, EXPECTED, marker="OBS ") == (True, "")
+    assert not observed(output, EXPECTED)[0]
+    assert observed(b"PASS\nOBS put a 1\nall 3 passed\n", EXPECTED, marker="OBS ") == (
+        False,
+        "line 2: expected 'get a 1', got no line; 1 came",
+    )
+
+
+def test_bytes_that_are_not_text_fail_as_a_wrong_line_does():
+    passed, message = observed(b"put a 1\nget \xff 1\ncount 2\n", EXPECTED)
+    assert not passed and message == "line 2: expected 'get a 1', got " + repr("get \\xff 1")
+    assert observed("caf\u00e9\n", ["caf\u00e9"])[0] and not observed("caf\udce9\n", ["caf\u00e9"])[0]
+
+
+def test_a_flood_fails_at_once_and_a_message_never_lists_what_was_expected():
+    assert observed(b"x" * 2000, EXPECTED, max_bytes=1000) == (
+        False,
+        "the output is 2000 bytes, over the limit of 1000",
+    )
+    started = time.monotonic()
+    assert observed("a\n" * 500_000, ["a"]) == (False, "line 2: expected no further line, got 'a'")
+    assert time.monotonic() - started < 5
+    passed, message = observed("z" * 5000 + "\n", ["k" * 500, "the second expected line", "the third"])
+    assert not passed and "second" not in message and "third" not in message and len(message) < 400
+
+
+def test_expected_lines_that_are_not_a_list_of_lines_are_the_graders_fault():
+    for wrong in ("put a 1\nget a 1", ["two\nlines"], [b"bytes"], [1]):
+        with pytest.raises(Fault):
+            outcome.observations("lines", "", wrong)
+    with pytest.raises(Fault):
+        outcome.observations("lines", "", [], marker="a\nb")
+    outcome._run.checks.clear()
+
+
+def test_observations_count_as_a_check_when_the_outcome_is_decided(graded):
+    code, files = graded(lambda: outcome.observations("store", "OBS 1\n", ["2"], marker="OBS ") and None)
+    assert code == 1 and files["reward.txt"] == "0\n"
+    (test,) = json.loads(files["ctrf.json"])["results"]["tests"]
+    assert test["name"] == "store" and test["message"] == "line 1: expected '2', got '1'"
+    assert graded(lambda: outcome.observations("store", "OBS 2\n", ["2"], marker="OBS ") and None)[0] == 0

@@ -180,6 +180,25 @@ with Session(tree) as run:
 outcome.check(case.name, result.ok and result.stdout == case.expected)
 ```
 
+Some checks cannot leave the process: a harness that must be linked or imported with the agent's code, to drive
+parts of it that no command reaches. Such a harness decides nothing. It prints what it observed, one observation
+a line, and the grader compares those lines with the ones it expects:
+
+```python
+EXPECTED = ["put a 1", "get a 1", "count 2"]   # held by the grader alone
+
+with Session(tree) as run:
+    result = run(["./harness"], timeout=60)
+outcome.observations("store", result.stdout, EXPECTED, marker="OBS ")
+```
+
+`outcome.observations` passes only when every observation is the expected line, in order, with none missing and
+none added. With a marker, whatever else the program prints counts neither way, a line that says PASS included.
+Two things keep this sound. The expected values must be nowhere the agent's process can read them: keep them in
+the grader or under the private paths, and take them out of any harness source that is compiled together with the
+agent's code. And where the property under test allows it, draw the inputs anew for each grading, so that the
+right lines cannot be known in advance and printed without doing the work.
+
 The same holds for measurements. A duration or a counter that the submission reports about itself is its own word;
 `Result` carries time and memory as the operating system accounted them.
 

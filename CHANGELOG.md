@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.0 (2026-12-08)
+
+- `outcome.observations` compares the lines a run wrote with the lines the grader expected, exactly, in order and
+  completely, and records one check. It is for a harness that has to share a process with the submission: the
+  harness prints what it observed and decides nothing, and the grader, which alone holds the expected lines,
+  compares. With a marker, only marked lines are observations.
+
 ## 2.2.0 (2026-12-08)
 
 - The new setting `isolation = "namespaces"` gives each session its own temporary folders, shared memory, message

@@ -1,5 +1,5 @@
 {
-  "version": "2.2.0",
+  "version": "2.3.0",
   "scale": "binary",
   "deadline_sec": 300,
   "on_deadline": "zero",

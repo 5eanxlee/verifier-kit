@@ -151,6 +151,7 @@ How `main` ends decides the outcome:
 |---|---|
 | `outcome.check(name, passed, message="", *, duration=0.0)` | Records one check for the report; returns `passed`. |
 | `outcome.expect(results, expected, *, messages=None, durations=None)` | Records one check per expected name from a mapping of name to bool; a name with no result fails as "did not run". Returns whether all passed. Results under other names are listed in the details. `messages` and `durations` map names to a test's output and its seconds. |
+| `outcome.observations(name, output, expected, *, marker=None, max_bytes=16 MiB)` | Records one check: whether the lines a run wrote are exactly the lines the grader expected. `output` is text or bytes, usually `Result.stdout`; `expected` is a list of lines. With `marker`, only lines that start with it are observations, taken without it, and other output counts neither way. A missing, an extra or a changed line fails; nothing is trimmed but one final line break; an observation that is not UTF-8, and output over `max_bytes`, fail too. The message gives the first difference only. Returns whether it passed. See [Judging outside](concepts.md#judging-outside). |
 | `outcome.decide(*, passed=None, score=None, reason="")` | Ends the run with a score. |
 | `outcome.fail(reason, **details)` | Ends the run as a 0 the submission caused. |
 | `outcome.fault(reason)` | Ends the run without a reward. |

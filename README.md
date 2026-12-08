@@ -99,8 +99,8 @@ offline.
 
 ```bash
 tools/build.sh                                               # writes dist/verifier_kit-<version>-py3-none-any.whl
-uv tool install dist/verifier_kit-2.2.0-py3-none-any.whl     # provides the verify command
-verify init path/to/task --wheel dist/verifier_kit-2.2.0-py3-none-any.whl
+uv tool install dist/verifier_kit-2.3.0-py3-none-any.whl     # provides the verify command
+verify init path/to/task --wheel dist/verifier_kit-2.3.0-py3-none-any.whl
 verify check path/to/task
 ```
 

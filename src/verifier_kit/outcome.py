@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +42,7 @@ __all__ = [
     "grade",
     "metric",
     "note",
+    "observations",
     "remaining",
 ]
 
@@ -52,6 +53,8 @@ EXIT_FAULT = 2
 # Seconds kept back from the deadline for stopping the submission and writing.
 _MARGIN = 15.0
 _LISTED = 200
+_OBSERVED_BYTES = 16 * 2**20
+_SHOWN = 120
 _PRINTED = 2000
 
 
@@ -149,6 +152,69 @@ def expect(
     if extra:
         note(unexpected_results=extra[:_LISTED], unexpected_result_count=len(extra))
     return passed
+
+
+def observations(
+    name: str,
+    output: str | bytes,
+    expected: Sequence[str],
+    *,
+    marker: str | None = None,
+    max_bytes: int = _OBSERVED_BYTES,
+) -> bool:
+    """Record one check: are the lines a run reported exactly the lines the grader expected?
+
+    Use it where a check has to run in the same process as the submission, as
+    a test harness linked or imported with it does. A verdict printed from
+    there is the submission's own word. So the harness prints only what it
+    observed, one observation a line, and the grader, which alone holds
+    ``expected``, compares.
+
+    ``output`` is what the run wrote, usually ``Result.stdout``. With
+    ``marker``, only the lines that start with it are observations, taken
+    without it, and the run's other output counts neither way. The comparison
+    is exact, in order and complete: a missing, an extra or a changed line
+    fails, and nothing is trimmed but one final line break. A grader for which
+    the order does not matter sorts both sides first. An observation that is
+    not UTF-8 fails as any wrong line does, and so does output over
+    ``max_bytes``.
+
+    A failed check's message gives the first difference only: the number of
+    the line, and a short form of what was expected there and of what came.
+    """
+    if isinstance(expected, (str, bytes)) or not all(isinstance(line, str) and "\n" not in line for line in expected):
+        raise Fault("observations() takes the expected lines as a list of strings without line breaks")
+    if marker is not None and (not isinstance(marker, str) or "\n" in marker):
+        raise Fault("the marker of observations() is a string without a line break")
+    wanted = list(expected)
+    data = output.encode("utf-8", "surrogatepass") if isinstance(output, str) else bytes(output)
+    if len(data) > max_bytes:
+        return check(name, False, f"the output is {len(data)} bytes, over the limit of {max_bytes}")
+    lines = data.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    if marker is not None:
+        prefix = marker.encode()
+        lines = [line[len(prefix) :] for line in lines if line.startswith(prefix)]
+    for number, line in enumerate(lines[: len(wanted) + 1], 1):
+        if number > len(wanted):
+            return check(name, False, f"line {number}: expected no further line, got {_shown(line)}")
+        try:
+            came: str | None = line.decode("utf-8")
+        except UnicodeDecodeError:
+            came = None
+        if came != wanted[number - 1]:
+            return check(name, False, f"line {number}: expected {_shown(wanted[number - 1])}, got {_shown(line)}")
+    if len(lines) < len(wanted):
+        missing = _shown(wanted[len(lines)])
+        return check(name, False, f"line {len(lines) + 1}: expected {missing}, got no line; {len(lines)} came")
+    return check(name, True)
+
+
+def _shown(line: str | bytes) -> str:
+    """One line in a form short and plain enough for a message."""
+    text = line if isinstance(line, str) else line.decode("utf-8", "backslashreplace")
+    return repr(text[:_SHOWN]) + (f" and {len(text) - _SHOWN} more characters" if len(text) > _SHOWN else "")
 
 
 def metric(name: str, value: float) -> None:
