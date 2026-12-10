@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.4.0 (2026-12-10)
+
+- `Session.run` takes `pipes=True`, which makes the command's standard input, output and error pipes instead of
+  files. The command then cannot seek in them, learn how much input is to come or change what it has written, and
+  `Limits.file_bytes` does not count what it writes to them, so `Limits(file_bytes=0)` forbids every file while
+  the output is still captured. Files remain the default.
+- Peak memory no longer follows the grader's own size. The kernel counts a process's peak from the size its parent
+  had when it was started, so every command read at least as large as the grader that started it, and a check on a
+  smaller program compared nothing. Each command is now started by a small helper, and reads from about 10 MiB up
+  whatever the grader holds. A reading that the grader's size had hidden is lower than before, so check any
+  threshold that was set on such readings. Starting a command takes about 3 ms longer under a small grader, and
+  no longer under a large one; CPU time is a few milliseconds less for each command, since one interpreter start
+  is no longer counted.
+- A command's working directory is entered by the session's user, after root has been given up. It was entered as
+  root, which follows a link the user has put in the directory's place, so a command could start inside a folder
+  under a private path. A directory that cannot be entered now fails the command with exit status 126; it ended
+  the run without a reward. A grader that ran a session's commands in a folder under a private path has to move
+  that folder out.
+- A command or a service that the kit stops before it has begun is stopped like any other. A timeout of a few
+  milliseconds, a deadline that leaves as little, or a service stopped at once ended the run without a reward,
+  because the kit took the stopped start for a boundary that could not be established. The same holds for a
+  command that a signal ends as it starts while a service of the session is running, whose processes are the same
+  user's.
+- `service.output()` and `service.errors()` stay readable after the service has stopped. They raised `ValueError`.
+- Sessions no longer need `os.pidfd_open`, which standalone builds of Python before 3.12.9 lack. Every command
+  failed there with `AttributeError`.
+- The command and its process group are ended by the helper that started it, which still holds them, so a signal
+  can no longer reach a process number that has passed to another process.
+- A relative `cwd` is taken from the grader's working directory in every mode. In a session with namespaces it was
+  taken from the root.
+
 ## 2.3.1 (2026-12-08)
 
 - The environment a session gives a command has the same size in every session. `HOME` and `TMPDIR` held the

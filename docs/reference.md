@@ -255,9 +255,16 @@ quietly when its reader has gone, and with standard streams it owns, so that it 
 Each command costs a few interpreter starts on top of its own time, some tens of milliseconds; a suite of thousands
 of short cases runs faster through one driver command that reports what each case produced.
 
+A command's standard streams are files, so that a process it leaves behind cannot hold the grader up. A file can be
+sought in, shows its size, can be cut short again after it was written, and counts against `file_bytes`. With
+`pipes=True` the three streams are pipes instead, as a shell pipeline gives them: the command cannot seek in them,
+learn how much input is to come or change what it has written, and `file_bytes` does not count what it writes to
+them. Use it for a program that is meant to work on a stream, and for a command that may write no file at all:
+with `Limits(file_bytes=0)` and `pipes=True` its output is still captured.
+
 | Member | Does |
 |---|---|
-| `session.run(command, *, timeout, stdin=b"", env=None, cwd=None, stdout=None)` | Runs one command to completion and returns a `Result`. A string runs under `/bin/sh -c`; a sequence runs as given. `cwd` defaults to the tree. `stdin` is bytes, or the path of a file of the grader's. `stdout` names a file of the grader's to receive standard output. Calling the session itself does the same: `run(...)`. |
+| `session.run(command, *, timeout, stdin=b"", env=None, cwd=None, stdout=None, pipes=False)` | Runs one command to completion and returns a `Result`. A string runs under `/bin/sh -c`; a sequence runs as given. `cwd` defaults to the tree; the command enters it as the session's user, and a directory it cannot enter fails the command with exit status 126. `stdin` is bytes, or the path of a file of the grader's. `stdout` names a file of the grader's to receive standard output. `pipes=True` makes the command's standard streams pipes. Calling the session itself does the same: `run(...)`. |
 | `session.service(command, **options)` | Returns a `Service`. |
 | `session.read(relative, *, max_bytes=...)` | A regular file below the tree as bytes, read without following links, or `None`. For a file under the home folder, use `files.read(session.home, relative)` before the session closes. |
 | `session.uid`, `session.home`, `session.tree` | The user's id, its home folder and the tree. The home folder is the user's own and is deleted when the session closes. To give the user inputs it can read and not change, keep them in a folder root owns outside the private paths and pass its path. To hand the user a folder of its own, such as a warm build cache or one writable folder inside a root-owned tree, copy or pick the folder and call `files.chown_tree(folder, session.uid, session.uid)`. |
@@ -314,14 +321,15 @@ and `intake.restore`, which read none.
 |---|---|
 | `returncode` | The exit status; negative for a signal; 127 or 126 when the program could not be run. |
 | `stdout`, `stderr` | Bytes, each cut at `limits.output_bytes`. `text` is `stdout` decoded. |
-| `timed_out` | The command was stopped at its timeout. |
+| `timed_out` | The command was stopped at its timeout. A timeout so short that the command had not begun counts the same. |
 | `truncated` | Standard output was longer than the cap. |
 | `ok`, `failed` | `ok` is a zero exit status, not timed out and not truncated. |
-| `wall_seconds`, `cpu_seconds`, `max_rss_bytes` | Measured by the grader from outside the command. They include the kit's launcher, which costs some tens of milliseconds and peaks at about 12 MiB, so a program smaller than that reads as 12 MiB. |
+| `wall_seconds`, `cpu_seconds`, `max_rss_bytes` | Measured by the grader from outside the command. They include the kit's launcher, which costs some tens of milliseconds and peaks at about 10 MiB, so a program smaller than that reads as about 10 MiB, whatever the grader's own size. A task that has to tell smaller programs apart measures them with a wrapper of its own. |
 
 **`Limits(*, processes=4096, file_bytes=4 GiB, address_space_bytes=None, cpu_seconds=None, open_files=None, output_bytes=64 MiB)`**
 
-`processes` counts every process and thread of the session's user. `file_bytes` caps any single file it writes. Keep
+`processes` counts every process and thread of the session's user. `file_bytes` caps any single file it writes,
+which includes its captured output unless the command runs with `pipes=True`. Keep
 `processes` below any cap the container itself puts on processes, or a fork bomb can use the container up and end the
 run as a fault. A limit above the container's own is refused when the session opens.
 `address_space_bytes` caps virtual memory per process; leave it unset for runtimes that reserve large address ranges,
@@ -345,8 +353,8 @@ leaving the block stops it and everything it started.
 | Member | Does |
 |---|---|
 | `service.alive()` | Whether the program is still running. |
-| `service.output()`, `service.errors()` | Standard output and standard error so far. |
-| `service.stop()` | Stops it and returns a `Result`. Calling it again returns the same result. Its process group is killed at once; while another service of the session is still running, a process that left the group is killed when that one stops or the session ends. |
+| `service.output()`, `service.errors()` | Standard output and standard error so far, and all there was once the service has stopped. |
+| `service.stop()` | Stops it and returns a `Result`. Calling it again returns the same result. A service stopped before it had begun is stopped like any other. Its process group is killed at once; while another service of the session is still running, a process that left the group is killed when that one stops or the session ends. |
 | `service.send(data, *, timeout=10)` | With `pipe=True`: writes to its standard input. |
 | `service.readline(*, timeout=10, max_bytes=1 MiB)` | With `pipe=True`: one line of its standard output, without the newline. |
 | `service.read(size, *, timeout=10)` | With `pipe=True`: exactly `size` bytes, for protocols framed by length. |

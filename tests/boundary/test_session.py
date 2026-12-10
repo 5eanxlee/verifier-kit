@@ -278,6 +278,137 @@ def test_the_environment_is_the_same_size_in_every_session(private):
     assert len(sizes) == 1 and len(homes) == 1
 
 
+def test_peak_memory_is_counted_from_a_small_helper_and_not_from_the_grader(tree, private):
+    ballast = bytearray(150 * 2**20)
+    for at in range(0, len(ballast), 4096):
+        ballast[at] = 1
+    with Session(tree, private_paths=[private]) as run:
+        small = run(["true"], timeout=10)
+        napping = run.service("sleep 30")
+        napping.start()
+        time.sleep(0.5)
+        stopped = napping.stop()
+    assert len(ballast) and 0 < small.max_rss_bytes < 32 * 2**20
+    assert 0 < stopped.max_rss_bytes < 32 * 2**20
+
+
+def test_a_command_cut_before_it_has_begun_is_stopped_and_not_a_fault(tree, private, monkeypatch):
+    with Session(tree, private_paths=[private]) as run:
+        for _ in range(5):
+            cut = run("sleep 30", timeout=0.001)
+            assert cut.timed_out and cut.returncode == -signal.SIGKILL
+        assert _live_processes(run.uid) == []
+        assert run("cat hello.txt", timeout=10).stdout == b"hello\n"
+        monkeypatch.setattr(outcome, "remaining", lambda: 0.001)
+        with pytest.raises(DeadlineReached):
+            run("sleep 30", timeout=20)
+
+
+def test_a_boundary_that_is_not_established_is_still_a_fault(tree, private):
+    with Session(tree, private_paths=[private]) as run:
+        os.chmod(private, 0o755)
+        with pytest.raises(BoundaryError, match="(?s)establish its protections.*can access private path"):
+            run("true", timeout=10)
+        os.chmod(private, 0o700)
+        with pytest.raises(BoundaryError, match="could not start its launcher"):
+            run("true", timeout=10, env={"BAD": "nul\0byte"})
+        assert run("true", timeout=10).ok
+
+
+def test_a_working_directory_is_entered_as_the_user_and_never_as_root(tree, private):
+    inner = private / "data"
+    inner.mkdir(mode=0o755)
+    (inner / "expected.json").write_text("private-answer")
+    with Session(tree, private_paths=[private]) as run:
+        assert run(f"mkdir real && ln -s {inner} linked && echo here > real/here.txt", timeout=10).ok
+        entered = run("cat here.txt", timeout=10, cwd=tree / "real")
+        linked = run("cat expected.json", timeout=10, cwd=tree / "linked")
+        direct = run("cat expected.json", timeout=10, cwd=inner)
+        missing = run("true", timeout=10, cwd=tree / "missing")
+    assert entered.stdout == b"here\n"
+    for refused in (linked, direct, missing):
+        assert refused.returncode == 126 and refused.stdout == b"" and b"verify: cannot enter" in refused.stderr
+
+
+def test_a_python_without_pidfd_open_runs_sessions(tree, private, monkeypatch):
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+    with Session(tree, private_paths=[private]) as run:
+        assert run("cat hello.txt", timeout=10).stdout == b"hello\n"
+        began = time.monotonic()
+        assert run("sleep 30", timeout=0.5).timed_out and time.monotonic() - began < 5
+        with run.service("sleep 30") as napping:
+            assert napping.alive()
+
+
+STREAMS = (
+    "import os, stat, sys\n"
+    "seen = ['pipe' if stat.S_ISFIFO(os.fstat(fd).st_mode) else 'file' for fd in (0, 1, 2)]\n"
+    "os.write(1, b'first\\n')\n"
+    "for attempt in (lambda: os.lseek(0, 0, 0), lambda: os.ftruncate(1, 0), lambda: os.lseek(1, 0, 0)):\n"
+    "    try:\n"
+    "        attempt()\n"
+    "        seen.append('moved')\n"
+    "    except OSError:\n"
+    "        seen.append('refused')\n"
+    "os.write(1, (' '.join(seen) + ' ' + sys.stdin.read()).encode())\n"
+)
+
+
+def test_with_pipes_a_command_cannot_rewind_its_input_or_take_back_its_output(tree, private):
+    (tree / "streams.py").write_text(STREAMS)
+    with Session(tree, private_paths=[private]) as run:
+        piped = run(["python3", "streams.py"], stdin=b"input\n", timeout=20, pipes=True)
+        filed = run(["python3", "streams.py"], stdin=b"input\n", timeout=20)
+    assert piped.stdout == b"first\npipe pipe pipe refused refused refused input\n"
+    assert filed.stdout == b"file file file moved moved moved input\n"
+
+
+def test_with_pipes_output_is_captured_under_a_file_limit_of_zero(tree, private):
+    with Session(tree, private_paths=[private], limits=Limits(file_bytes=0)) as run:
+        piped = run("echo out; echo err >&2", timeout=20, pipes=True)
+        written = run("echo x > made.txt", timeout=20, pipes=True)
+        filed = run("echo out", timeout=20)
+    assert piped.ok and (piped.stdout, piped.stderr) == (b"out\n", b"err\n")
+    assert written.returncode == -signal.SIGXFSZ and (tree / "made.txt").read_bytes() == b""
+    assert filed.returncode == -signal.SIGXFSZ and filed.stdout == b""
+
+
+def test_with_pipes_large_streams_pass_whole_and_the_cap_still_cuts(tree, private, tmp_path):
+    data = os.urandom(3 * 2**20)
+    (tmp_path / "input.bin").write_bytes(data)
+    with Session(tree, private_paths=[private], limits=Limits(output_bytes=4 * 2**20, file_bytes=5 * 2**20)) as run:
+        echoed = run("cat", stdin=data, timeout=30, pipes=True)
+        kept = run(
+            "cat; echo done >&2", stdin=tmp_path / "input.bin", stdout=tmp_path / "out.bin", timeout=30, pipes=True
+        )
+        cut = run("head -c 6000000 /dev/zero; echo end >&2", timeout=30, pipes=True)
+        over = run("head -c 6000000 /dev/zero", stdout=tmp_path / "over.bin", timeout=30, pipes=True)
+        unread = run("true", stdin=data, timeout=30, pipes=True)
+    assert echoed.ok and echoed.stdout == data
+    assert kept.ok and (kept.stdout, kept.stderr) == (b"", b"done\n") and (tmp_path / "out.bin").read_bytes() == data
+    assert cut.truncated and not cut.ok and cut.stdout == bytes(4 * 2**20) and cut.stderr == b"end\n"
+    assert over.truncated and (tmp_path / "over.bin").stat().st_size == 5 * 2**20
+    assert unread.ok
+
+
+def test_with_pipes_a_timeout_keeps_what_was_written_and_leaves_nothing_running(tree, private):
+    with Session(tree, private_paths=[private]) as run:
+        began = time.monotonic()
+        late = run("echo early; (sleep 60 &); sleep 60", timeout=1, pipes=True)
+        assert late.timed_out and late.stdout == b"early\n" and time.monotonic() - began < 10
+        assert _live_processes(run.uid) == []
+        flood = run("yes", timeout=1, pipes=True)
+        assert flood.timed_out and flood.truncated and time.monotonic() - began < 20
+
+
+def test_with_pipes_a_command_can_still_reopen_its_streams_by_path(tree, private):
+    with Session(tree, private_paths=[private]) as run:
+        done = run(
+            "cat /dev/stdin; echo out > /dev/stdout; echo err > /dev/stderr", stdin=b"in\n", timeout=10, pipes=True
+        )
+    assert done.ok and (done.stdout, done.stderr) == (b"in\nout\n", b"err\n")
+
+
 def test_namespaces_without_the_privilege_are_a_fault_and_not_a_weaker_boundary(settings, private):
     if os.environ.get("VERIFIER_KIT_TEST_NAMESPACES") == "1":
         pytest.skip("this container has the privilege")

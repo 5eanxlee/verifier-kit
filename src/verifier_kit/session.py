@@ -17,6 +17,7 @@ is simpler.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import resource
@@ -31,7 +32,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, NamedTuple
 
 from verifier_kit import files, leftovers, namespaces, outcome
 from verifier_kit._vendor.rewardkit import sandbox
@@ -47,13 +48,78 @@ _KILL_SECONDS = 30.0
 _DISCARD_SECONDS = 600.0
 _SWEEP_SECONDS = 5.0
 _REAP_SECONDS = 5.0
+# A command cut short sooner than this, before the boundary was established, had not begun; later it is a fault.
+_START_SECONDS = 10.0
+_PIPE_CHUNK = 65536
 
-# Runs after the boundary checks, as the session's user: sets the limits, undoes
-# what Python changed for itself at startup (the signals it ignores, and the
-# locale variable it sets under a C locale), then becomes the command.
+# Runs as root between the grader and each command, and stays small. It enters the session's namespaces if
+# there are any, and forks. Its child gives up root, establishes and checks the boundary, and becomes the
+# command. The helper names the child and waits for it. When the child has ended, or on SIGTERM, it ends the
+# child and its process group, reaps it and reports how it ended and what it used. Asked to hold, it first
+# says that the child has ended and leaves the group running until SIGTERM, as a service's group is left.
+#
+# The command is thereby the child of a small process: the kernel counts a process's peak memory from the
+# size its parent had when it was started, which would otherwise be the grader's own. And the helper alone
+# signals the command, while it still holds it unreaped, so no signal can reach a process number that has
+# since been given to another process.
+_START = """\
+import os, sys
+import _signal as signal
+uid, report, hold, enter = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "hold", sys.argv[4]
+watched = {signal.SIGTERM, signal.SIGCHLD}
+before = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+for entry in map(int, enter.split(",") if enter else ()):
+    os.setns(entry, 0)
+    os.close(entry)
+child = os.fork()
+if child == 0:
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        os.close(report)
+        os.setsid()
+        os.umask(0o022)
+        os.setgroups([])
+        os.setresgid(uid, uid, uid)
+        os.setresuid(uid, uid, uid)
+        boundary, sys.argv = sys.argv[5], ["-c", sys.argv[6]]
+        exec(compile(boundary, "<boundary>", "exec"), {"__name__": "__main__"})
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+    os._exit(1)
+null = os.open(os.devnull, os.O_RDWR)
+for stream in (0, 1, 2):
+    os.dup2(null, stream)
+os.write(report, b"%d\\n" % child)
+asked = False
+while os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+    if signal.sigwait(watched) == signal.SIGTERM:
+        asked = True
+        os.kill(child, signal.SIGKILL)
+if hold and not asked:
+    os.write(report, b"ended\\n")
+    signal.sigwait({signal.SIGTERM})
+try:
+    os.killpg(child, signal.SIGKILL)
+except OSError:
+    pass
+_, status, usage = os.wait4(child, 0)
+os.write(report, b"%d %r %r %d\\n" % (status, usage.ru_utime, usage.ru_stime, usage.ru_maxrss))
+os._exit(0)
+"""
+
+# Runs after the boundary checks, as the session's user: enters the working directory, sets the limits,
+# undoes what Python changed for itself at startup (the signals it ignores, and the locale variable it sets
+# under a C locale), then becomes the command.
 _LIMITED_EXEC = """\
 import json, os, resource, signal, sys
 plan = json.loads(sys.argv[1])
+if plan["cwd"] is not None:
+    try:
+        os.chdir(plan["cwd"])
+    except OSError as exc:
+        sys.stderr.write(f"verify: cannot enter {plan['cwd']}: {exc.strerror}\\n")
+        sys.exit(126)
 for name, value in plan["limits"].items():
     resource.setrlimit(getattr(resource, name), (value, value))
 for name in ("SIGPIPE", "SIGXFSZ", "SIGXFZ"):
@@ -72,9 +138,9 @@ except OSError as exc:
 """
 
 
-def _launcher(limits: Limits, env: Mapping[str, str]) -> list[str]:
-    """The command prefix that applies ``limits`` and hands on exactly the environment ``env``."""
-    plan = {"limits": limits._rlimits(), "ctype": env.get("LC_CTYPE")}
+def _launcher(limits: Limits, env: Mapping[str, str], cwd: str | None = None) -> list[str]:
+    """The command prefix that enters ``cwd``, applies ``limits`` and hands on exactly the environment ``env``."""
+    plan = {"limits": limits._rlimits(), "ctype": env.get("LC_CTYPE"), "cwd": cwd}
     return [sys.executable, "-I", "-S", "-c", _LIMITED_EXEC, json.dumps(plan)]
 
 
@@ -276,6 +342,7 @@ class Session:
         env: Mapping[str, str] | None = None,
         cwd: str | os.PathLike[str] | None = None,
         stdout: str | os.PathLike[str] | None = None,
+        pipes: bool = False,
     ) -> Result:
         """Run one command to completion as the session's user.
 
@@ -285,6 +352,11 @@ class Session:
         left, unless a service of this session is running. ``stdin`` is bytes,
         or the path of a file of the grader's to read from. ``stdout`` names a
         file of the grader's to receive standard output instead of memory.
+
+        The command's standard streams are files unless ``pipes`` is set. With
+        pipes it cannot seek in them, learn how much input is to come or
+        change what it has written, and ``Limits.file_bytes`` does not count
+        what it writes to them.
 
         A command cut short by the grading deadline raises
         :class:`DeadlineReached`, which ends the run as the task's
@@ -300,45 +372,49 @@ class Session:
             raise _out_of_time()
 
         with ExitStack() as scope:
-            out = scope.enter_context(_sink(self._call_dir, stdout))
-            err = scope.enter_context(tempfile.TemporaryFile(dir=self._call_dir))
-            _hand_over(err, self.uid)
-            if stdout is None:
-                _hand_over(out, self.uid)
-            if isinstance(stdin, bytes):
-                source = scope.enter_context(tempfile.TemporaryFile(dir=self._call_dir))
-                source.write(stdin)
-                source.seek(0)
-                _hand_over(source, self.uid)
+            streams: _Pipes | None = None
+            out: IO[bytes] | int
+            err: IO[bytes] | int
+            source: IO[bytes] | int
+            if pipes:
+                feed: IO[bytes] = io.BytesIO(stdin) if isinstance(stdin, bytes) else scope.enter_context(_source(stdin))
+                kept = None if stdout is None else scope.enter_context(_sink(self._call_dir, stdout))
+                streams = scope.enter_context(_Pipes(self.uid, feed, kept, self.limits))
+                source, out, err = streams.child_in, streams.child_out, streams.child_err
             else:
-                source = scope.enter_context(open(os.open(stdin, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb"))
+                out = scope.enter_context(_sink(self._call_dir, stdout))
+                err = scope.enter_context(tempfile.TemporaryFile(dir=self._call_dir))
+                _hand_over(err, self.uid)
+                if stdout is None:
+                    _hand_over(out, self.uid)
+                if isinstance(stdin, bytes):
+                    source = scope.enter_context(tempfile.TemporaryFile(dir=self._call_dir))
+                    source.write(stdin)
+                    source.seek(0)
+                    _hand_over(source, self.uid)
+                else:
+                    source = scope.enter_context(_source(stdin))
             started = time.monotonic()
             outcome._began()
             try:
-                process, ready = self._spawn(
-                    command, env=env, cwd=cwd, stdin=source, stdout=out, stderr=err, scope=scope
-                )
-                status, usage = _wait(process.pid, limit)
-                timed_out = status is None
-                try:
-                    if self._services:
-                        _signal_group(process.pid)
-                    elif not _kill_cohort(self.uid):
-                        raise BoundaryError("the command's processes could not be stopped; discard the container")
-                    if timed_out:
-                        status, usage = _wait(process.pid, _REAP_SECONDS)
-                        if status is None:
-                            raise BoundaryError("a stopped command could not be reaped; discard the container")
-                finally:
-                    process.returncode = os.waitstatus_to_exitcode(status) if status is not None else -signal.SIGKILL
+                process = self._spawn(command, env=env, cwd=cwd, stdin=source, stdout=out, stderr=err, scope=scope)
+                if streams is not None:
+                    streams.handed()
+                timed_out = not process.wait(limit, streams)
+                process.finish()
+                if not self._services and not _kill_cohort(self.uid):
+                    raise BoundaryError("the command's processes could not be stopped; discard the container")
             finally:
                 outcome._ended()
             elapsed = time.monotonic() - started
-            errors, _ = _contents(err, self.limits.output_bytes)
-            _check_started(ready, errors)
+            if streams is not None:
+                output, errors, truncated = streams.finish()
+            else:
+                errors, _ = _contents(err, self.limits.output_bytes)
+                output, truncated = (b"", False) if stdout is not None else _contents(out, self.limits.output_bytes)
+            process.check_started(errors, cut=timed_out, waited=limit, beside=bool(self._services))
             if timed_out and limit < timeout:
                 raise DeadlineReached("the grading deadline was reached while the submission was running")
-            output, truncated = (b"", False) if stdout is not None else _contents(out, self.limits.output_bytes)
             return Result(
                 returncode=process.returncode,
                 stdout=output,
@@ -346,8 +422,8 @@ class Session:
                 timed_out=timed_out,
                 truncated=truncated,
                 wall_seconds=elapsed,
-                cpu_seconds=(usage.ru_utime + usage.ru_stime) if usage else 0.0,
-                max_rss_bytes=usage.ru_maxrss * 1024 if usage else 0,
+                cpu_seconds=process.usage.ru_utime + process.usage.ru_stime,
+                max_rss_bytes=process.usage.ru_maxrss * 1024,
             )
 
     def service(self, command: str | Sequence[str], **options: Any) -> Any:
@@ -384,18 +460,21 @@ class Session:
         stdout: IO[bytes] | int,
         stderr: IO[bytes] | int,
         scope: ExitStack,
-    ) -> tuple[subprocess.Popen[bytes], IO[bytes]]:
+        hold: bool = False,
+    ) -> _Command:
         argv = [_SHELL, "-c", command] if isinstance(command, str) else [os.fspath(part) for part in command]
         if not argv or not argv[-1 if isinstance(command, str) else 0].strip():
             raise ValueError("the command is empty")
         ready = scope.enter_context(tempfile.TemporaryFile(dir=self._call_dir))
         settings = scope.enter_context(tempfile.TemporaryFile(dir=self._call_dir))
         environment = self._environment(env)
+        # Entered by the launcher, as the session's user: root would follow a link the user had put in the way.
+        directory = os.path.abspath(cwd if cwd is not None else (self.tree or self.home))
         settings.write(
             json.dumps(
                 {
                     "uid": self.uid,
-                    "command": [*_launcher(self.limits, environment), *argv],
+                    "command": [*_launcher(self.limits, environment, directory), *argv],
                     "ready_fd": ready.fileno(),
                     "private_paths": [str(path) for path in self._private],
                     "env": environment,
@@ -403,33 +482,293 @@ class Session:
             ).encode()
         )
         settings.seek(0)
-        directory = Path(cwd) if cwd is not None else (self.tree or self.home)
-        bootstrap = [sys.executable, "-I", "-S", "-c", sandbox._BOOTSTRAP, str(settings.fileno())]
-        identity: dict[str, Any]
-        handed: tuple[int, ...] = (ready.fileno(), settings.fileno())
-        if self._space is None:
-            identity = {"user": self.uid, "group": self.uid, "extra_groups": [], "cwd": directory}
-        else:
-            handed += self._space.entries
-            # The command starts as root for as long as it takes to enter the namespaces, and gives root up there.
-            bootstrap = self._space.enter(self.uid, directory, bootstrap[1:])
-            identity = {"cwd": "/"}
+        entries = () if self._space is None else self._space.entries
+        report, reporting = os.pipe()
+        scope.callback(os.close, report)
+        helper = [sys.executable, "-I", "-S", "-c", _START, str(self.uid), str(reporting), "hold" if hold else "end"]
+        helper += [",".join(map(str, entries)), sandbox._BOOTSTRAP, str(settings.fileno())]
         try:
-            process = subprocess.Popen(
-                bootstrap,
+            # The helper starts as root, and its child gives root up before the boundary is checked.
+            started = subprocess.Popen(
+                helper,
                 stdin=stdin,
                 stdout=stdout,
                 stderr=stderr,
-                **identity,
+                cwd="/",
                 start_new_session=True,
                 close_fds=True,
-                pass_fds=handed,
+                pass_fds=(ready.fileno(), settings.fileno(), reporting, *entries),
                 env={},
-                umask=0o022,
             )
         except OSError as exc:
-            raise BoundaryError(f"cannot start a command as the session's user in {directory}: {exc}") from exc
-        return process, ready
+            raise BoundaryError(f"cannot start a command: {exc}") from exc
+        finally:
+            os.close(reporting)
+        process = _Command(started, report, ready)
+        scope.callback(process.close)
+        return process
+
+
+class _Usage(NamedTuple):
+    ru_utime: float = 0.0
+    ru_stime: float = 0.0
+    ru_maxrss: int = 0
+
+
+class _HelperGone(Exception):
+    """The helper closed its report."""
+
+
+class _Command:
+    """One command as the kit started it.
+
+    The kit waits for the helper that started it. The helper names the
+    command's process and, when the command has ended or the kit asks, ends
+    it and its process group and reports how it ended and what it used. The
+    helper of a service holds an ended program until it is asked.
+    """
+
+    def __init__(self, helper: subprocess.Popen[bytes], report: int, ready: IO[bytes]) -> None:
+        self._helper = helper
+        self._report = report
+        self._ready = ready
+        self._read = b""
+        self._pid: int | None = None
+        self._ended = False
+        self.status: int | None = None
+        self.usage = _Usage()
+
+    @property
+    def pid(self) -> int:
+        """The command's own process, which leads its process group."""
+        end = time.monotonic() + _START_SECONDS
+        while self._pid is None:
+            if not self._step(end - time.monotonic(), None):
+                raise BoundaryError("the helper that starts a session's commands did not name the command")
+        return self._pid
+
+    @property
+    def returncode(self) -> int:
+        return -signal.SIGKILL if self.status is None else os.waitstatus_to_exitcode(self.status)
+
+    def wait(self, seconds: float, streams: _Pipes | None = None) -> bool:
+        """Wait up to ``seconds`` for the command to end, moving ``streams`` meanwhile; say whether it has ended."""
+        end = time.monotonic() + seconds
+        while not self._ended and self.status is None:
+            if not self._step(end - time.monotonic(), streams):
+                return False
+        return True
+
+    def finish(self) -> None:
+        """Have the helper end the command and its process group, reap it and report."""
+        if self.status is not None:
+            return
+        # The helper is the kit's own child and not yet reaped, so the number is still its own.
+        os.kill(self._helper.pid, signal.SIGTERM)
+        end = time.monotonic() + _REAP_SECONDS
+        try:
+            while self.status is None:
+                if not self._step(end - time.monotonic(), None, reap=False):
+                    raise BoundaryError("a stopped command could not be reaped; discard the container")
+        except _HelperGone:
+            # Asked to stop before it had started anything, the helper ends by the signal itself.
+            if self._pid is not None or self._reap() != -signal.SIGTERM:
+                raise BoundaryError("the helper that starts a session's commands ended without a report") from None
+            self.status = signal.SIGKILL
+
+    def close(self) -> None:
+        """End the command if the kit was interrupted before it did."""
+        if self.status is None and self._helper.returncode is None:
+            try:
+                self.finish()
+            except BoundaryError:
+                pass  # what is left is killed and confirmed when the session closes
+
+    def check_started(self, errors: bytes, *, cut: bool, waited: float, beside: bool) -> None:
+        """Raise unless the boundary was established, or the command was ended before it could be.
+
+        ``cut`` says that the kit ended the command, after ``waited`` seconds;
+        a command ended that early had not begun. ``beside`` says that a
+        service of the session was running: its processes are the same user's
+        and can signal the command as it starts. Either way nothing of the
+        submission's ran in the command, and it counts as stopped, not as a
+        fault.
+        """
+        self._ready.seek(0)
+        marker = self._ready.read()
+        if marker == b"ready":
+            return
+        if marker.startswith(b"ready"):
+            raise BoundaryError(f"the session could not start its launcher: {marker[5:].decode(errors='replace')}")
+        signalled = self.status is not None and os.WIFSIGNALED(self.status)
+        killed = signalled and os.WTERMSIG(self.status or 0) == signal.SIGKILL
+        if (cut and killed and waited < _START_SECONDS) or (beside and signalled):
+            return
+        tail = errors[-2000:].decode(errors="replace")
+        raise BoundaryError(f"the session could not establish its protections: {tail}")
+
+    def _step(self, seconds: float, streams: _Pipes | None, *, reap: bool = True) -> bool:
+        """Take in the next line of the helper's report within ``seconds``; say whether one came."""
+        end = time.monotonic() + seconds
+        while b"\n" not in self._read:
+            left = max(0.0, end - time.monotonic())
+            if streams is not None:
+                readable = streams.turn(self._report, left)
+            else:
+                readable = bool(select.select([self._report], [], [], left)[0])
+            if readable:
+                data = os.read(self._report, 4096)
+                if not data:
+                    if reap:
+                        self._reap()
+                        raise BoundaryError("the helper that starts a session's commands ended without a report")
+                    raise _HelperGone
+                self._read += data
+            elif time.monotonic() >= end:
+                return False
+        line, _, self._read = self._read.partition(b"\n")
+        if self._pid is None:
+            self._pid = int(line)
+        elif line == b"ended":
+            self._ended = True
+        else:
+            status, user, system, peak = line.split()
+            self.usage = _Usage(float(user), float(system), int(peak))
+            self.status = int(status)
+            self._reap()
+        return True
+
+    def _reap(self) -> int:
+        """Collect the helper, which has ended or is ending; return how it exited."""
+        if self._helper.returncode is None:
+            self._helper.returncode = os.waitstatus_to_exitcode(os.waitpid(self._helper.pid, 0)[1])
+        return self._helper.returncode
+
+
+class _Pipes:
+    """A command's standard streams as pipes, fed and drained while it runs.
+
+    ``feed`` is what the command reads. Standard output goes to ``kept``, a
+    file of the grader's, or to memory when there is none; standard error goes
+    to memory. What is over the limits is read and dropped, so that the
+    command is not held up.
+    """
+
+    def __init__(self, uid: int, feed: IO[bytes], kept: IO[bytes] | None, limits: Limits) -> None:
+        self._feed = feed
+        self._kept = kept
+        self._cap = limits.output_bytes
+        self._room = limits.file_bytes
+        self._chunk = b""
+        self._output = bytearray()
+        self._errors = bytearray()
+        self._written = 0
+        self._truncated = False
+        self.child_in = self.child_out = self.child_err = self._to = self._out = self._err = -1
+        try:
+            self.child_in, self._to = os.pipe()
+            self._out, self.child_out = os.pipe()
+            self._err, self.child_err = os.pipe()
+            for end in (self.child_in, self.child_out, self.child_err):
+                _hand_over(end, uid)
+            for end in (self._to, self._out, self._err):
+                os.set_blocking(end, False)
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self) -> _Pipes:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for name in ("child_in", "child_out", "child_err", "_to", "_out", "_err"):
+            self._shut(name)
+
+    def handed(self) -> None:
+        """The command has its ends of the pipes; the grader lets go of its copies."""
+        for name in ("child_in", "child_out", "child_err"):
+            self._shut(name)
+
+    def turn(self, watched: int, seconds: float) -> bool:
+        """Move what can be moved, waiting up to ``seconds`` for any of it; say whether ``watched`` became readable."""
+        readers = [end for end in (watched, self._out, self._err) if end >= 0]
+        writers = [self._to] if self._to >= 0 else []
+        if not readers and not writers:
+            time.sleep(seconds)
+            return False
+        readable, writable, _ = select.select(readers, writers, [], seconds)
+        if writable:
+            self._give()
+        for name in ("_out", "_err"):
+            if getattr(self, name) in readable:
+                self._take(name)
+        return watched in readable
+
+    def finish(self) -> tuple[bytes, bytes, bool]:
+        """What the command wrote, with what it left in the pipes: output, errors, and whether output was cut."""
+        self._shut("_to")
+        for name in ("_out", "_err"):
+            # A process that outlived the command may still be writing; what it has not written by now is not kept.
+            for _ in range(1024):
+                if not self._take(name):
+                    break
+        self.close()
+        return bytes(self._output), bytes(self._errors), self._truncated
+
+    def _give(self) -> None:
+        try:
+            for _ in range(16):
+                if not self._chunk:
+                    self._chunk = self._feed.read(_PIPE_CHUNK)
+                    if not self._chunk:
+                        self._shut("_to")
+                        return
+                self._chunk = self._chunk[os.write(self._to, self._chunk) :]
+        except BlockingIOError:
+            return
+        except OSError:
+            self._shut("_to")  # the command closed its input
+
+    def _take(self, name: str) -> bool:
+        """Read some of one stream; say whether more may be waiting."""
+        end = getattr(self, name)
+        if end < 0:
+            return False
+        try:
+            for _ in range(16):
+                data = os.read(end, _PIPE_CHUNK)
+                if not data:
+                    self._shut(name)
+                    return False
+                self._keep(name, data)
+        except BlockingIOError:
+            return False
+        except OSError:
+            self._shut(name)
+            return False
+        return True
+
+    def _keep(self, name: str, data: bytes) -> None:
+        if name == "_err":
+            self._errors += data[: max(0, self._cap - len(self._errors))]
+        elif self._kept is None:
+            room = max(0, self._cap - len(self._output))
+            self._output += data[:room]
+            self._truncated |= len(data) > room
+        else:
+            room = len(data) if self._room is None else max(0, self._room - self._written)
+            self._kept.write(data[:room])
+            self._written += min(len(data), room)
+            self._truncated |= len(data) > room
+
+    def _shut(self, name: str) -> None:
+        end = getattr(self, name)
+        if end >= 0:
+            setattr(self, name, -1)
+            os.close(end)
 
 
 def _out_of_time() -> Exception:
@@ -520,34 +859,9 @@ def _sink(directory: Path, target: str | os.PathLike[str] | None) -> IO[bytes]:
     return open(os.open(target, flags, 0o600), "wb")
 
 
-def _wait(pid: int, seconds: float) -> tuple[int | None, Any]:
-    """Wait for a child up to ``seconds``; return its status and resource usage."""
-    try:
-        pidfd = os.pidfd_open(pid)
-    except OSError:
-        pidfd = -1
-    try:
-        if pidfd >= 0:
-            if not select.select([pidfd], [], [], seconds)[0]:
-                return None, None
-        else:
-            end = time.monotonic() + seconds
-            while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
-                if time.monotonic() >= end:
-                    return None, None
-                time.sleep(0.01)
-        _, status, usage = os.wait4(pid, 0)
-        return status, usage
-    finally:
-        if pidfd >= 0:
-            os.close(pidfd)
-
-
-def _signal_group(pid: int) -> None:
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+def _source(path: str | os.PathLike[str]) -> IO[bytes]:
+    """A file of the grader's for a command to read from."""
+    return open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb")
 
 
 def _kill_cohort(uid: int, seconds: float = _KILL_SECONDS) -> bool:
@@ -594,17 +908,6 @@ def _contents(stream: IO[bytes], limit: int) -> tuple[bytes, bool]:
     stream.seek(0)
     data = stream.read(limit + 1)
     return data[:limit], len(data) > limit
-
-
-def _check_started(ready: IO[bytes], errors: bytes) -> None:
-    ready.seek(0)
-    marker = ready.read()
-    if marker == b"ready":
-        return
-    tail = errors[-2000:].decode(errors="replace")
-    if marker.startswith(b"ready"):
-        raise BoundaryError(f"the session could not start its launcher: {marker[5:].decode(errors='replace')}")
-    raise BoundaryError(f"the session could not establish its protections: {tail}")
 
 
 def _close_all() -> None:

@@ -130,3 +130,15 @@ def test_a_session_on_the_shared_network_is_reached_by_the_grader(settings, priv
         time.sleep(0.5)
         assert reach() == b"reached\n"
         assert run("echo mark > /tmp/mark", timeout=10).ok and not os.path.exists("/tmp/mark")
+
+
+def test_in_namespaces_commands_start_stop_and_are_measured_as_elsewhere(settings, private):
+    settings(isolation="namespaces")
+    with Session(private_paths=[private]) as run:
+        piped = run("cat", stdin=b"through\n", timeout=20, pipes=True)
+        small = run(["true"], timeout=20)
+        cut = run("sleep 30", timeout=0.001)
+        with run.service("sleep 30") as brief:
+            pass
+    assert piped.stdout == b"through\n" and 0 < small.max_rss_bytes < 32 * 2**20
+    assert cut.timed_out and brief.stop().returncode == -9

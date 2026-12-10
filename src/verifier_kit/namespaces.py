@@ -100,20 +100,6 @@ while True:
     signal.pause()
 """
 
-# Runs as root for an instant: enters the session's namespaces, gives up root for good, then becomes the launcher.
-_ENTER = """\
-import os, sys
-uid, cwd = int(sys.argv[1]), sys.argv[2]
-for entry in map(int, sys.argv[3].split(",")):
-    os.setns(entry, 0)
-    os.close(entry)
-os.chdir(cwd)
-os.setgroups([])
-os.setresgid(uid, uid, uid)
-os.setresuid(uid, uid, uid)
-os.execv(sys.executable, [sys.executable, *sys.argv[4:]])
-"""
-
 
 @dataclass
 class Space:
@@ -121,18 +107,12 @@ class Space:
 
     ``entries`` are the namespaces themselves, held open, so that a command
     enters exactly these and never whatever a reused process number names.
+    The helper that starts a command enters them as root, before the command
+    gives root up.
     """
 
     process: subprocess.Popen[bytes]
     entries: tuple[int, ...]
-
-    def enter(self, uid: int, cwd: str | os.PathLike[str], command: Sequence[str]) -> list[str]:
-        """The command that runs ``command`` as ``uid`` inside the namespaces, starting in ``cwd``.
-
-        Start it as root and hand it ``entries`` open; it gives up root before ``command`` begins.
-        """
-        prefix = [sys.executable, "-I", "-S", "-c", _ENTER, str(uid), os.fspath(cwd)]
-        return [*prefix, ",".join(map(str, self.entries)), *command]
 
     def close(self) -> None:
         """Let go of the namespaces and end the holder. They go with the last process in them."""

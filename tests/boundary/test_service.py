@@ -130,3 +130,52 @@ def test_a_crashed_service_left_to_the_session_is_not_a_fault(tree, private):
         while crashed.alive() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not crashed.alive()
+
+
+def test_output_and_errors_stay_readable_after_the_stop(tree, private):
+    with Session(tree, private_paths=[private]) as session:
+        with session.service("echo err >&2; echo out; sleep 30", ready=ready.output("out")) as stopped:
+            assert stopped.errors() == b"err\n"
+        assert (stopped.output(), stopped.errors()) == (b"out\n", b"err\n")
+        left = session.service("echo late >&2; echo up; sleep 30", ready=ready.output("up"))
+        left.start()
+        with pytest.raises(RuntimeError, match="never started"):
+            session.service("true").errors()
+    assert (left.output(), left.errors()) == (b"up\n", b"late\n")
+
+
+def test_a_service_stopped_before_it_has_begun_is_not_a_fault(tree, private):
+    with Session(tree, private_paths=[private]) as session:
+        for _ in range(5):
+            with session.service("sleep 30") as brief:
+                pass
+            assert brief.stop().returncode == -9
+        with pytest.raises(NotReady):
+            session.service("sleep 30", ready=lambda service: False, ready_timeout=0.001).start()
+        with session.service("echo up; sleep 30", ready=ready.output("up")) as later:
+            assert later.alive()
+        assert _live_processes(session.uid) == []
+
+
+def test_a_service_that_signals_its_siblings_fails_them_and_is_no_fault(tree, private):
+    with Session(tree, private_paths=[private]) as session:
+        with session.service("while :; do kill -9 -1 2>/dev/null; done"):
+            time.sleep(0.2)
+            ended = [session.run("true", timeout=5).returncode for _ in range(8)]
+        assert set(ended) <= {0, -9} and -9 in ended
+        assert session.run("cat page.txt", timeout=10).stdout == b"page\n"
+
+
+def test_what_a_service_left_in_its_group_runs_until_the_stop(tree, private):
+    with Session(tree, private_paths=[private]) as session:
+        other = session.service("sleep 30")
+        other.start()
+        time.sleep(0.5)
+        alone = len(_live_processes(session.uid))
+        left = session.service("(sleep 30 &); exit 0")
+        left.start()
+        time.sleep(0.5)
+        assert not left.alive() and len(_live_processes(session.uid)) == alone + 1
+        left.stop()
+        time.sleep(0.2)
+        assert other.alive() and len(_live_processes(session.uid)) == alone

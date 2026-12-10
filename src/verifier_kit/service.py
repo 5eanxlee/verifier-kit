@@ -10,7 +10,8 @@ so a service that hangs cannot stall the grader.
 
 With ``pipe=True`` the grader talks to the program over its standard input and
 output, one line at a time. Otherwise standard output is kept in a file, like
-standard error, and read back with :meth:`Service.output`.
+standard error, and read back with :meth:`Service.output`. Both stay readable
+after the service has stopped.
 """
 
 from __future__ import annotations
@@ -31,16 +32,12 @@ from typing import TYPE_CHECKING, Any
 from verifier_kit import outcome
 from verifier_kit.errors import BoundaryError, Fail
 from verifier_kit.session import (
-    _REAP_SECONDS,
     DeadlineReached,
     Result,
-    _check_started,
     _contents,
     _hand_over,
     _kill_cohort,
     _out_of_time,
-    _signal_group,
-    _wait,
 )
 
 if TYPE_CHECKING:
@@ -100,15 +97,13 @@ class Service:
         self._pipe = pipe
         self._scope: ExitStack | None = None
         self._process: Any = None
-        self._status: int | None = None
-        self._usage: Any = None
         self._started = 0.0
         self._buffer = b""
         self._to = self._from = -1
         self._out: Any = None
         self._err: Any = None
-        self._marker: Any = None
         self._result: Result | None = None
+        self._last: tuple[bytes, bytes] | None = None
 
     def __enter__(self) -> Service:
         self.start()
@@ -119,6 +114,7 @@ class Service:
 
     @property
     def pid(self) -> int:
+        """The process the program runs in, which leads its process group."""
         return self._process.pid
 
     def start(self) -> None:
@@ -146,7 +142,7 @@ class Service:
                 child_out = self._out.fileno()
             self._started = time.monotonic()
             try:
-                self._process, self._marker = self.session._spawn(
+                self._process = self.session._spawn(
                     self._command,
                     env=self._env,
                     cwd=self._cwd,
@@ -154,6 +150,7 @@ class Service:
                     stdout=child_out,
                     stderr=self._err,
                     scope=scope,
+                    hold=True,
                 )
             finally:
                 os.close(child_in)
@@ -192,13 +189,7 @@ class Service:
 
     def alive(self) -> bool:
         """Whether the program is still running."""
-        if self._scope is None or self._status is not None:
-            return False
-        status, usage = _wait(self._process.pid, 0)
-        if status is None:
-            return True
-        self._status, self._usage = status, usage
-        return False
+        return self._scope is not None and not self._process.wait(0)
 
     def send(self, data: bytes, *, timeout: float = 10.0) -> None:
         """Write to the program's standard input within ``timeout`` seconds."""
@@ -261,14 +252,31 @@ class Service:
         return self.readline(timeout=max(0.001, end - time.monotonic()))
 
     def output(self) -> bytes:
-        """Standard output so far, when it is kept in a file."""
-        if self._out is None:
+        """Standard output so far, when it is kept in a file; after the stop, all there was."""
+        if self._pipe:
             raise RuntimeError("the service's output goes to a pipe; read it with readline()")
+        if self._scope is None:
+            return self._stopped()[0]
         return _contents(self._out, self.session.limits.output_bytes)[0]
 
     def errors(self) -> bytes:
-        """Standard error so far."""
+        """Standard error so far; after the stop, all there was."""
+        if self._scope is None:
+            return self._stopped()[1]
         return _contents(self._err, self.session.limits.output_bytes)[0]
+
+    def _stopped(self) -> tuple[bytes, bytes]:
+        if self._last is None:
+            raise RuntimeError("the service has nothing to read: it was never started, or its stop failed")
+        return self._last
+
+    def _keep(self) -> tuple[bytes, bytes, bool]:
+        """Read what the program wrote before its files are closed: output, errors, and whether output was cut."""
+        cap = self.session.limits.output_bytes
+        errors, _ = _contents(self._err, cap)
+        output, truncated = (self._buffer, False) if self._out is None else _contents(self._out, cap)
+        self._last = (output, errors)
+        return output, errors, truncated
 
     def stop(self) -> Result:
         """Stop the program and everything it started, and return what it wrote."""
@@ -279,30 +287,25 @@ class Service:
             return self._result
         session = self.session
         session._services.discard(self)
+        process = self._process
         try:
-            _signal_group(self._process.pid)
+            # A program still running is ended here, by the kit; one that had ended already ended by itself.
+            cut = not process.wait(0)
+            waited = time.monotonic() - self._started
+            process.finish()
             if not session._services and not _kill_cohort(session.uid):
                 raise BoundaryError("the service's processes could not be stopped; discard the container")
-            if self._status is None:
-                self._status, self._usage = _wait(self._process.pid, _REAP_SECONDS)
-                if self._status is None:
-                    raise BoundaryError("a stopped service could not be reaped; discard the container")
-            self._process.returncode = os.waitstatus_to_exitcode(self._status)
             elapsed = time.monotonic() - self._started
-            errors, _ = _contents(self._err, session.limits.output_bytes)
-            _check_started(self._marker, errors)
-            output, truncated = (
-                (self._buffer, False) if self._out is None else _contents(self._out, session.limits.output_bytes)
-            )
-            usage = self._usage
+            output, errors, truncated = self._keep()
+            process.check_started(errors, cut=cut, waited=waited, beside=bool(session._services))
             self._result = Result(
-                returncode=self._process.returncode,
+                returncode=process.returncode,
                 stdout=output,
                 stderr=errors,
                 truncated=truncated,
                 wall_seconds=elapsed,
-                cpu_seconds=(usage.ru_utime + usage.ru_stime) if usage else 0.0,
-                max_rss_bytes=usage.ru_maxrss * 1024 if usage else 0,
+                cpu_seconds=process.usage.ru_utime + process.usage.ru_stime,
+                max_rss_bytes=process.usage.ru_maxrss * 1024,
             )
             return self._result
         finally:
@@ -313,10 +316,8 @@ class Service:
         scope, self._scope = self._scope, None
         if scope is not None:
             try:
-                _signal_group(self._process.pid)
-                if self._status is None:
-                    self._status, self._usage = _wait(self._process.pid, _REAP_SECONDS)
-                self._process.returncode = os.waitstatus_to_exitcode(self._status) if self._status is not None else -9
+                self._process.close()
+                self._keep()
             finally:
                 outcome._ended()
                 scope.close()

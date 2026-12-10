@@ -59,8 +59,8 @@ Code run through `Worker`, `Session` or `Service`:
   nothing;
 - gets a minimal environment and none of the grader's variables;
 - runs under a time limit set by the grader, a limit on processes and threads, and a limit on file size;
-- writes its output to files the grader holds, not to pipes, so a process that keeps a stream open cannot stall the
-  grader.
+- writes its output to files the grader holds, or to pipes the grader drains when a command is run with them; either
+  way a process that keeps a stream open cannot stall the grader.
 
 Before each command starts, a small launcher running as the new user checks all of this from the inside and refuses to
 continue otherwise. When a command, a session or its last running service ends, every process of that user is killed by
@@ -238,7 +238,8 @@ handed on. It is for the grader's own, trusted programs only: the boundary above
 - **The tree after a session.** A session's user owned the tree, its repository included. Nothing that reads
   settings from the tree, such as Git or a build tool, should then run there as root.
 - **Small measurements.** Time and peak memory include the kit's launcher: some tens of milliseconds, and about
-  12 MiB below which peak memory cannot read.
+  10 MiB below which peak memory cannot read. A task that has to tell smaller programs apart measures them with a
+  wrapper of its own.
 - **Repositories inside a repository.** A change is captured with Git, which leaves out a folder that is a
   repository of its own.
 - **Files Git ignores.** A change is captured as Git sees it, so a new file under a pattern of the repository's
@@ -257,5 +258,5 @@ handed on. It is for the grader's own, trusted programs only: the boundary above
 - **Platform.** The boundary needs root in a Linux container whose bind mounts enforce file permissions. The kit's
   own Python must be runnable by the session's user, so a task that locks every other program away has to leave
   the interpreter open.
-- **Terminals.** A command's standard streams are files, or pipes for a service. A program that needs a terminal is
-  given one by the task's own launcher, run as the session's command.
+- **Terminals.** A command's standard streams are files, or pipes when the grader asks for them. A program that needs
+  a terminal is given one by the task's own launcher, run as the session's command.
